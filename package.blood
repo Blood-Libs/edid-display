@@ -1,0 +1,23 @@
+/// Pure Blood zero-allocation binary codec for VESA E-EDID 1.3 / 1.4
+/// (128-byte Base Block) and CTA-861 Extension Blocks (128-byte blocks):
+/// fixed 8-byte header & mod-256 checksum validation, 15-bit PNP 3-letter
+/// manufacturer ID codec, digital/analog DisplayParams, 10-bit CIE 1931
+/// Chromaticity coordinates, 24-bit EstablishedTimings, EDID-version-aware
+/// StandardTimings, DetailedTimingDescriptor (with `refresh_rate_mhz()`),
+/// full MonitorDescriptor taxonomy (ProductName/SerialNumber/UnspecifiedText
+/// with zero-alloc CP437 UTF-8 decoding, RangeLimits with EDID 1.4 offsets,
+/// WhitePoint, Extra StandardTimings, ColorManagement, CVT Timings,
+/// EstablishedTimingsIII, Dummy, ManufacturerDefined), CTA-861 Extension
+/// Blocks (`CtaExtensionView`, `CtaDataBlockIter` for Audio SAD, Video VIC,
+/// Vendor-Specific HDMI 1.4 / HDMI Forum, Speaker Allocation, Extended HDR
+/// Static Metadata / Colorimetry / Video Capability, and trailing DTDs),
+/// multi-block `EdidDocumentView`, zero-alloc `scan_edid_summary`, and
+/// canonical writers (`SliceEdidWriter` zero-alloc + `EdidWriter`).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "edid_display"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

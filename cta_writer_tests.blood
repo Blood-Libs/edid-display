@@ -1,0 +1,657 @@
+/// Comprehensive CTA-861 Extension Block, multi-block `EdidDocumentView`,
+/// `scan_edid_summary`, `SliceEdidWriter`, and `EdidWriter` round-trip tests.
+namespace edid_display
+
+priv fn sample_4k60_dtd() -> DetailedTimingDescriptor {
+    DetailedTimingDescriptor {
+        pixel_clock_10khz: 53325u16,
+        h_active: 3840u16,
+        h_blank: 160u16,
+        v_active: 2160u16,
+        v_blank: 62u16,
+        h_front_porch: 48u16,
+        h_sync_width: 32u16,
+        v_front_porch: 3u8,
+        v_sync_width: 5u8,
+        h_size_mm: 697u16,
+        v_size_mm: 392u16,
+        h_border: 0u8,
+        v_border: 0u8,
+        flags: 0x1Eu8,
+    }
+}
+
+priv fn sample_1080p60_dtd() -> DetailedTimingDescriptor {
+    DetailedTimingDescriptor {
+        pixel_clock_10khz: 14850u16,
+        h_active: 1920u16,
+        h_blank: 280u16,
+        v_active: 1080u16,
+        v_blank: 45u16,
+        h_front_porch: 88u16,
+        h_sync_width: 44u16,
+        v_front_porch: 4u8,
+        v_sync_width: 5u8,
+        h_size_mm: 697u16,
+        v_size_mm: 392u16,
+        h_border: 0u8,
+        v_border: 0u8,
+        flags: 0x1Eu8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. CTA-861 Full Data Block Collection & Trailing DTDs
+// ---------------------------------------------------------------------------
+
+test "cta861_full_audio_video_hdmi_hdr_colorimetry_speaker_and_dtd_roundtrip" {
+    let svds: [CtaShortVideoDescriptor; 4] = [
+        CtaShortVideoDescriptor { vic: 16u8, native: true },  // 1080p60 native
+        CtaShortVideoDescriptor { vic: 31u8, native: false }, // 1080p50
+        CtaShortVideoDescriptor { vic: 97u8, native: false }, // 4K60 16:9 (CTA-861-F)
+        CtaShortVideoDescriptor { vic: 107u8, native: false }, // 4K60 64:27
+    ]
+    let sads: [CtaShortAudioDescriptor; 3] = [
+        CtaShortAudioDescriptor { format_code: 1u8, max_channels: 2u8, sample_rates_mask: 0x07u8, detail_byte: 0x07u8 },  // LPCM 2ch
+        CtaShortAudioDescriptor { format_code: 1u8, max_channels: 8u8, sample_rates_mask: 0x7Fu8, detail_byte: 0x07u8 },  // LPCM 8ch
+        CtaShortAudioDescriptor { format_code: 10u8, max_channels: 8u8, sample_rates_mask: 0x06u8, detail_byte: 0x01u8 }, // E-AC-3 Atmos
+    ]
+    let dtds: [DetailedTimingDescriptor; 2] = [sample_4k60_dtd(), sample_1080p60_dtd()]
+
+    let cta_buf: [u8; 128] = [0u8; 128]
+    let written: u64 = SliceEdidWriter.write_cta_block(mut cta_buf, CtaBlockSpec {
+        revision: 3u8,
+        underscan: true,
+        basic_audio: true,
+        ycbcr444: true,
+        ycbcr422: true,
+        native_dtd_count: 2u8,
+        audio_sads: sads,
+        video_svds: svds,
+        hdmi_14: .Some((0x1200u16, 300u16)),
+        hdmi_forum: .Some((1u8, 600u16, true, true)),
+        speaker_allocation: .Some(CtaSpeakerAllocation { byte0: 0x0Fu8, byte1: 0u8, byte2: 0u8 }),
+        colorimetry: .Some(CtaColorimetry { flags0: 0xC0u8, flags1: 0x80u8 }),
+        hdr_static_metadata: .Some(CtaHdrStaticMetadata {
+            eotf_mask: 0x0Du8, // SDR + PQ + HLG
+            descriptors_mask: 0x01u8,
+            max_luminance_raw: 128u8,
+            max_frame_avg_luminance_raw: 100u8,
+            min_luminance_raw: 10u8,
+        }),
+        video_capability: .Some(CtaVideoCapability { flags: 0xC0u8 }),
+        dtds: dtds,
+    })?
+    assert written == 128u64
+    assert verify_block_checksum(cta_buf)
+
+    let cta: CtaExtensionView = CtaExtensionView.parse(cta_buf)?
+    assert cta.tag() == EXT_TAG_CTA_861
+    assert cta.revision() == 3u8
+    assert cta.underscan() && cta.basic_audio() && cta.ycbcr444() && cta.ycbcr422()
+    assert cta.native_dtd_count() == 2u8
+
+    let seen_video: bool = false
+    let seen_audio: bool = false
+    let seen_speaker: bool = false
+    let seen_hdmi14: bool = false
+    let seen_hdmi20: bool = false
+    let seen_vcap: bool = false
+    let seen_color: bool = false
+    let seen_hdr: bool = false
+
+    let it: CtaDataBlockIter = cta.data_blocks()
+    loop {
+        let .Some(blk) = it.next() else { break }
+        match blk {
+            .Video(v) => {
+                seen_video = true
+                assert v.svd_count() == 4u64
+                assert v.svd(0u64) == .Some(CtaShortVideoDescriptor { vic: 16u8, native: true })
+                assert v.svd(2u64) == .Some(CtaShortVideoDescriptor { vic: 97u8, native: false })
+                assert v.svd(4u64).is_none()
+            }
+            .Audio(a) => {
+                seen_audio = true
+                assert a.sad_count() == 3u64
+                let a1: CtaShortAudioDescriptor = a.sad(1u64) ?? fail EdidError.InvalidTimingParameter
+                assert a1.format_code == 1u8 && a1.max_channels == 8u8 && a1.sample_rates_mask == 0x7Fu8
+                let a2: CtaShortAudioDescriptor = a.sad(2u64) ?? fail EdidError.InvalidTimingParameter
+                assert a2.format_code == 10u8 && a2.max_channels == 8u8
+            }
+            .SpeakerAllocation(sa) => {
+                seen_speaker = true
+                assert sa.fl_fr() && sa.lfe() && sa.fc() && sa.bl_br() && !sa.bc() && !sa.flc_frc()
+            }
+            .VendorSpecific(vs) => {
+                if vs.is_hdmi_14() {
+                    seen_hdmi14 = true
+                    assert vs.hdmi_cec_physical_addr() == .Some(0x1200u16)
+                    assert vs.hdmi_max_tmds_mhz() == .Some(300u16)
+                } else if vs.is_hdmi_forum() {
+                    seen_hdmi20 = true
+                    assert vs.hdmi_forum_version() == .Some(1u8)
+                    assert vs.hdmi_forum_max_tmds_mhz() == .Some(600u16)
+                    assert vs.hdmi_forum_scdc_present()
+                    assert vs.hdmi_forum_supports_vrr()
+                }
+            }
+            .Extended(ext) => match ext {
+                .VideoCapability(vc) => {
+                    seen_vcap = true
+                    assert vc.quantization_selectable_rgb() && vc.quantization_selectable_ycc()
+                }
+                .Colorimetry(cm) => {
+                    seen_color = true
+                    assert cm.bt2020_rgb() && cm.bt2020_ycc() && cm.dcip3_rgb() && !cm.adobe_rgb()
+                }
+                .HdrStaticMetadata(hm) => {
+                    seen_hdr = true
+                    assert hm.supports_sdr() && hm.supports_hdr10_pq() && hm.supports_hlg()
+                    assert hm.max_luminance_raw == 128u8
+                    assert hm.max_frame_avg_luminance_raw == 100u8
+                    assert hm.min_luminance_raw == 10u8
+                }
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+    }
+    assert seen_video && seen_audio && seen_speaker && seen_hdmi14 && seen_hdmi20 && seen_vcap && seen_color && seen_hdr
+
+    let dit: CtaDtdIter = cta.dtds()
+    assert dit.next() == .Some(sample_4k60_dtd())
+    assert dit.next() == .Some(sample_1080p60_dtd())
+    assert dit.next().is_none()
+}
+
+test "cta861_empty_block_dtd_offset_zero" {
+    let cta_buf: [u8; 128] = [0u8; 128]
+    let _ = SliceEdidWriter.write_cta_block(mut cta_buf, CtaBlockSpec {
+        underscan: false,
+        basic_audio: false,
+        ycbcr444: false,
+        ycbcr422: false,
+        native_dtd_count: 0u8,
+    })?
+    let cta: CtaExtensionView = CtaExtensionView.parse(cta_buf)?
+    assert cta.dtd_offset() == 0u8
+    assert cta.data_block_bytes().len() == 0u64
+    let dbit: CtaDataBlockIter = cta.data_blocks()
+    assert dbit.next().is_none()
+    let dit: CtaDtdIter = cta.dtds()
+    assert dit.next().is_none()
+}
+
+test "cta861_ycbcr420_and_vesa_dtc_and_extended_other" {
+    // Hand-craft a valid CTA-861 block containing VESA DTC (tag 5), YCbCr420 Video (ext 0x0E),
+    // YCbCr420 CapMap (ext 0x0F), and InfoFrame (ext 0x20)
+    let raw: [u8; 128] = [0u8; 128]
+    raw[0u64] = EXT_TAG_CTA_861
+    raw[1u64] = 3u8
+    raw[2u64] = 18u8 // DBC in 4..18 (14 bytes)
+    raw[3u64] = 0x00u8
+    // Tag 5 (VESA DTC), len 2 -> 3 bytes at 4..7
+    raw[4u64] = (5u8 << 5u8) | 2u8
+    raw[5u64] = 0xAAu8
+    raw[6u64] = 0xBBu8
+    // Tag 7 (Extended), len 3, ext=0x0E (YCbCr420 Video: VIC 96, 97) -> 4 bytes at 7..11
+    raw[7u64] = (7u8 << 5u8) | 3u8
+    raw[8u64] = CTA_EXT_YCBCR420_VIDEO
+    raw[9u64] = 96u8
+    raw[10u64] = 97u8
+    // Tag 7 (Extended), len 2, ext=0x0F (YCbCr420 CapMap: 0x03) -> 3 bytes at 11..14
+    raw[11u64] = (7u8 << 5u8) | 2u8
+    raw[12u64] = CTA_EXT_YCBCR420_CAPABILITY_MAP
+    raw[13u64] = 0x03u8
+    // Tag 7 (Extended), len 3, ext=0x20 (InfoFrame) -> 4 bytes at 14..18
+    raw[14u64] = (7u8 << 5u8) | 3u8
+    raw[15u64] = CTA_EXT_INFOFRAME
+    raw[16u64] = 0x01u8
+    raw[17u64] = 0x02u8
+    raw[127u64] = compute_block_checksum(raw[0u64..127u64])
+
+    let cta: CtaExtensionView = CtaExtensionView.parse(raw)?
+    let it: CtaDataBlockIter = cta.data_blocks()
+    assert it.next() is .Some(.VesaDtc(_))
+    match it.next() {
+        .Some(.Extended(.YCbCr420Video(v))) => {
+            assert v.svd_count() == 2u64
+            assert v.svd(1u64) == .Some(CtaShortVideoDescriptor { vic: 97u8, native: false })
+        }
+        _ => assert false,
+    }
+    assert it.next() is .Some(.Extended(.YCbCr420CapMap(_)))
+    assert it.next() is .Some(.Extended(.Other { ext_tag: 0x20u8, .. }))
+    assert it.next().is_none()
+}
+
+// ---------------------------------------------------------------------------
+// 2. EdidWriter & Multi-Block EdidDocumentView (256B, 384B, 512B)
+// ---------------------------------------------------------------------------
+
+test "edid_writer_multi_block_512b_with_blockmap_cta_and_displayid" {
+    let w: EdidWriter = EdidWriter.new()
+    let name: [u8; 10] = [0x4Cu8, 0x47u8, 0x20u8, 0x4Fu8, 0x4Cu8, 0x45u8, 0x44u8, 0x20u8, 0x34u8, 0x4Bu8] // "LG OLED 4K"
+    w.write_base(BaseBlockSpec {
+        manufacturer: [0x4Cu8, 0x47u8, 0x44u8], // "LGD"
+        product_code: 0x4B01u16,
+        serial_number: 424242u32,
+        descriptors: [
+            .DetailedTiming(sample_4k60_dtd()),
+            .ProductName(name),
+            .RangeLimits(RangeLimitsDescriptor {
+                min_v_rate_hz: 40u16,
+                max_v_rate_hz: 120u16,
+                min_h_rate_khz: 30u16,
+                max_h_rate_khz: 270u16,
+                max_pixel_clock_mhz: 1180u16,
+                timing_support_flag: 0x01u8,
+                offset_flags: 0x08u8,
+            }),
+            .Dummy,
+        ],
+    })?
+    assert w.len() == 128u64
+
+    // Extension 0: Block Map (0xF0)
+    let bmap: [u8; 128] = [0u8; 128]
+    bmap[0u64] = EXT_TAG_BLOCK_MAP
+    bmap[1u64] = EXT_TAG_CTA_861
+    bmap[2u64] = EXT_TAG_DISPLAYID
+    w.add_raw_extension(bmap)?
+
+    // Extension 1: CTA-861 with HDMI Forum + HDR10 + BT.2020
+    let svds: [CtaShortVideoDescriptor; 2] = [
+        CtaShortVideoDescriptor { vic: 97u8, native: false },
+        CtaShortVideoDescriptor { vic: 16u8, native: true },
+    ]
+    w.add_cta_extension(CtaBlockSpec {
+        video_svds: svds,
+        hdmi_14: .Some((0x1000u16, 300u16)),
+        hdmi_forum: .Some((1u8, 600u16, true, true)),
+        colorimetry: .Some(CtaColorimetry { flags0: 0xC0u8, flags1: 0x00u8 }),
+        hdr_static_metadata: .Some(CtaHdrStaticMetadata {
+            eotf_mask: 0x0Cu8,
+            descriptors_mask: 0x01u8,
+            max_luminance_raw: 0u8,
+            max_frame_avg_luminance_raw: 0u8,
+            min_luminance_raw: 0u8,
+        }),
+    })?
+
+    // Extension 2: DisplayID (0x70)
+    let did: [u8; 128] = [0u8; 128]
+    did[0u64] = EXT_TAG_DISPLAYID
+    did[1u64] = 0x20u8 // DisplayID 2.0
+    w.add_raw_extension(did)?
+
+    assert w.len() == 512u64
+    let bytes: Vec<u8> = w.into_vec()
+    let doc: EdidDocumentView = EdidDocumentView.parse(bytes.view_of())?
+    assert doc.extension_count() == 3u8
+    assert doc.block_count() == 4u64
+    assert doc.extension(0u64) is .Some(.BlockMap(_))
+    assert doc.extension(1u64) is .Some(.Cta861(_))
+    assert doc.extension(2u64) is .Some(.DisplayId(_))
+    assert doc.extension(3u64).is_none()
+
+    let sum: EdidSummary = scan_edid_summary(bytes.view_of())?
+    assert sum.manufacturer == [0x4Cu8, 0x47u8, 0x44u8]
+    assert sum.preferred_h == 3840u16 && sum.preferred_v == 2160u16
+    assert sum.extension_count == 3u8
+    assert sum.cta_extension_count == 1u8
+    assert sum.cta_vic_count == 2u8
+    assert sum.has_hdmi && sum.has_hdmi_forum && sum.has_hdr10 && sum.has_hlg && sum.has_bt2020
+}
+
+test "writer_exact_bit_for_bit_reserialization_of_card0_vga_1" {
+    // Re-serialize Samsung SyncMaster from parsed fields and verify all 128 bytes match!
+    let orig: EdidBlockView = EdidBlockView.parse(CARD0_VGA_1)?
+    let h: EdidHeader = orig.header()
+    let st: [Option<StandardTiming>; 8] = [
+        orig.standard_timing(0u64),
+        orig.standard_timing(1u64),
+        orig.standard_timing(2u64),
+        orig.standard_timing(3u64),
+        orig.standard_timing(4u64),
+        orig.standard_timing(5u64),
+        orig.standard_timing(6u64),
+        orig.standard_timing(7u64),
+    ]
+    let d0: DetailedTimingDescriptor = orig.preferred_timing() ?? fail EdidError.InvalidTimingParameter
+    let rl: RangeLimitsDescriptor = orig.range_limits() ?? fail EdidError.InvalidTimingParameter
+    let pname: MonitorTextView = orig.product_name() ?? fail EdidError.InvalidTimingParameter
+    let sname: MonitorTextView = orig.serial_string() ?? fail EdidError.InvalidTimingParameter
+
+    let out: [u8; 128] = [0u8; 128]
+    let _ = SliceEdidWriter.write_base_block(mut out, BaseBlockSpec {
+        manufacturer: h.manufacturer,
+        product_code: h.product_code,
+        serial_number: h.serial_number,
+        manufacture_week: h.manufacture_week,
+        manufacture_year: h.manufacture_year,
+        edid_version: h.edid_version,
+        edid_revision: h.edid_revision,
+        display: orig.display_params(),
+        chromaticity: orig.chromaticity(),
+        established: orig.established_timings(),
+        standard_timings: st,
+        descriptors: [
+            .DetailedTiming(d0),
+            .RangeLimits(rl),
+            .ProductName(pname.trimmed_ascii()),
+            .SerialNumber(sname.trimmed_ascii()),
+        ],
+        extension_count: orig.extension_count(),
+    })?
+
+    let i: u64 = 0u64
+    while i < 128u64 {
+        assert out[i] == CARD0_VGA_1[i]
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. CTA-861, Document & Writer Error Paths
+// ---------------------------------------------------------------------------
+
+test "cta_and_document_error_paths" {
+    // Wrong extension tag
+    let bad_tag: [u8; 128] = [0u8; 128]
+    bad_tag[0u64] = 0x70u8
+    bad_tag[127u64] = compute_block_checksum(bad_tag[0u64..127u64])
+    let r_tag: Result<CtaExtensionView, EdidError> = try { CtaExtensionView.parse(bad_tag)? }
+    assert r_tag is .Err(.InvalidExtensionTag { expected: 0x02u8, actual: 0x70u8 })
+
+    // Invalid dtd_offset = 2 (must be 0 or 4..=127)
+    let bad_off: [u8; 128] = [0u8; 128]
+    bad_off[0u64] = EXT_TAG_CTA_861
+    bad_off[2u64] = 2u8
+    bad_off[127u64] = compute_block_checksum(bad_off[0u64..127u64])
+    let r_off: Result<CtaExtensionView, EdidError> = try { CtaExtensionView.parse(bad_off)? }
+    assert r_off is .Err(.InvalidCtaDtdOffset { dtd_offset: 2u8 })
+
+    // Missing extension block (base declares 1 extension, input is only 128B)
+    let only_base: [u8] = CARD0_DP_3[0u64..128u64]
+    let r_miss: Result<EdidDocumentView, EdidError> = try { EdidDocumentView.parse(only_base)? }
+    assert r_miss is .Err(.MissingExtensions { declared: 1u8, available: 0u8 })
+
+    // Corrupt extension block checksum (block_index == 1)
+    let bad_ext_cs: [u8; 256] = CARD0_DP_3
+    bad_ext_cs[255u64] = bad_ext_cs[255u64] ^ 0xFFu8
+    let r_ecs: Result<EdidDocumentView, EdidError> = try { EdidDocumentView.parse(bad_ext_cs)? }
+    assert r_ecs is .Err(.InvalidChecksum { block_index: 1u8, .. })
+
+    // Malformed CTA data block length exceeding dtd_offset terminates cleanly without trap
+    let bad_dbc: [u8; 128] = [0u8; 128]
+    bad_dbc[0u64] = EXT_TAG_CTA_861
+    bad_dbc[1u64] = 3u8
+    bad_dbc[2u64] = 8u8 // DBC has only 4 bytes
+    bad_dbc[4u64] = (CTA_TAG_VIDEO << 5u8) | 20u8 // claims 20 bytes > 3 remaining
+    bad_dbc[127u64] = compute_block_checksum(bad_dbc[0u64..127u64])
+    let cta: CtaExtensionView = CtaExtensionView.parse(bad_dbc)?
+    let it: CtaDataBlockIter = cta.data_blocks()
+    assert it.next().is_none()
+}
+
+test "writer_rejects_overflow_small_buffer_long_text_and_invalid_dtd" {
+    let small: [u8; 64] = [0u8; 64]
+    let r_sm: Result<u64, EdidError> = try { SliceEdidWriter.write_base_block(mut small, BaseBlockSpec {})? }
+    assert r_sm is .Err(.BufferTooSmall { needed: 128u64, available: 64u64 })
+
+    let blk: [u8; 128] = [0u8; 128]
+    let long_name: [u8; 14] = [0x41u8; 14]
+    let r_txt: Result<u64, EdidError> = try {
+        SliceEdidWriter.write_base_block(mut blk, BaseBlockSpec {
+            descriptors: [.ProductName(long_name), .Dummy, .Dummy, .Dummy],
+        })?
+    }
+    assert r_txt is .Err(.InvalidTextLength { length: 14u64 })
+
+    // DTD with h_active > 4095 rejected
+    let bad_dtd: DetailedTimingDescriptor = DetailedTimingDescriptor {
+        pixel_clock_10khz: 50000u16,
+        h_active: 5120u16,
+        h_blank: 160u16,
+        v_active: 2160u16,
+        v_blank: 62u16,
+        h_front_porch: 48u16,
+        h_sync_width: 32u16,
+        v_front_porch: 3u8,
+        v_sync_width: 5u8,
+        h_size_mm: 600u16,
+        v_size_mm: 300u16,
+        h_border: 0u8,
+        v_border: 0u8,
+        flags: 0x1Eu8,
+    }
+    let r_dtd: Result<u64, EdidError> = try {
+        SliceEdidWriter.write_base_block(mut blk, BaseBlockSpec {
+            descriptors: [.DetailedTiming(bad_dtd), .Dummy, .Dummy, .Dummy],
+        })?
+    }
+    assert r_dtd is .Err(.InvalidTimingParameter)
+
+    // CTA writer overflow (7 DTDs = 126 bytes > 123 bytes max)
+    let seven_dtds: [DetailedTimingDescriptor; 7] = [
+        sample_1080p60_dtd(), sample_1080p60_dtd(), sample_1080p60_dtd(),
+        sample_1080p60_dtd(), sample_1080p60_dtd(), sample_1080p60_dtd(),
+        sample_1080p60_dtd(),
+    ]
+    let r_ovf: Result<u64, EdidError> = try {
+        SliceEdidWriter.write_cta_block(mut blk, CtaBlockSpec { dtds: seven_dtds })?
+    }
+    assert r_ovf is .Err(.CtaBlockOverflow { .. })
+
+    // EdidWriter.add_cta_extension before write_base fails
+    let empty_w: EdidWriter = EdidWriter.new()
+    let r_nobase: Result<(), EdidError> = try { empty_w.add_cta_extension(CtaBlockSpec {})? }
+    assert r_nobase is .Err(.InvalidHeader)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Additional CTA-861, Document & Writer Edge Case Tests
+// ---------------------------------------------------------------------------
+
+test "cta861_vendor_specific_non_hdmi_freesync_and_short_blocks" {
+    let raw: [u8; 128] = [0u8; 128]
+    raw[0u64] = EXT_TAG_CTA_861
+    raw[1u64] = 3u8
+    raw[2u64] = 17u8 // DBC in 4..17
+    // AMD FreeSync VSDB (OUI 00-00-1A -> wire 1A 00 00) len 5 -> 6 bytes at 4..10
+    raw[4u64] = (CTA_TAG_VENDOR_SPECIFIC << 5u8) | 5u8
+    raw[5u64] = 0x1Au8
+    raw[6u64] = 0x00u8
+    raw[7u64] = 0x00u8
+    raw[8u64] = 0x30u8 // min 48Hz
+    raw[9u64] = 0x90u8 // max 144Hz
+    // Reserved tag 6 len 2 -> 3 bytes at 10..13
+    raw[10u64] = (6u8 << 5u8) | 2u8
+    raw[11u64] = 0x11u8
+    raw[12u64] = 0x22u8
+    // Short speaker allocation len 2 (< 3 -> Reserved) -> 3 bytes at 13..16
+    raw[13u64] = (CTA_TAG_SPEAKER_ALLOCATION << 5u8) | 2u8
+    raw[14u64] = 0x01u8
+    raw[15u64] = 0x00u8
+    // Empty extended tag len 0 -> 1 byte at 16..17
+    raw[16u64] = (CTA_TAG_EXTENDED << 5u8) | 0u8
+    raw[127u64] = compute_block_checksum(raw[0u64..127u64])
+
+    let cta: CtaExtensionView = CtaExtensionView.parse(raw)?
+    let it: CtaDataBlockIter = cta.data_blocks()
+    match it.next() {
+        .Some(.VendorSpecific(vs)) => {
+            assert vs.oui == OUI_AMD_FREESYNC
+            assert !vs.is_hdmi_14() && !vs.is_hdmi_forum()
+            assert vs.hdmi_cec_physical_addr().is_none()
+            assert vs.hdmi_max_tmds_mhz().is_none()
+            assert vs.hdmi_forum_version().is_none()
+            assert !vs.hdmi_forum_scdc_present() && !vs.hdmi_forum_supports_vrr()
+        }
+        _ => assert false,
+    }
+    assert it.next() is .Some(.Reserved { tag: 6u8, .. })
+    assert it.next() is .Some(.Reserved { tag: 4u8, .. })
+    assert it.next() is .Some(.Reserved { tag: 7u8, .. })
+    assert it.next().is_none()
+}
+
+test "cta861_hdmi14_minimal_without_max_tmds_and_hdmi_forum_no_vrr" {
+    let buf: [u8; 128] = [0u8; 128]
+    let _ = SliceEdidWriter.write_cta_block(mut buf, CtaBlockSpec {
+        hdmi_14: .Some((0x2100u16, 0u16)),
+        hdmi_forum: .Some((1u8, 340u16, false, false)),
+    })?
+    let cta: CtaExtensionView = CtaExtensionView.parse(buf)?
+    let it: CtaDataBlockIter = cta.data_blocks()
+    match it.next() {
+        .Some(.VendorSpecific(v1)) => {
+            assert v1.is_hdmi_14()
+            assert v1.hdmi_cec_physical_addr() == .Some(0x2100u16)
+            assert v1.hdmi_max_tmds_mhz().is_none()
+        }
+        _ => assert false,
+    }
+    match it.next() {
+        .Some(.VendorSpecific(v2)) => {
+            assert v2.is_hdmi_forum()
+            assert v2.hdmi_forum_max_tmds_mhz() == .Some(340u16)
+            assert !v2.hdmi_forum_scdc_present()
+            assert !v2.hdmi_forum_supports_vrr()
+        }
+        _ => assert false,
+    }
+    assert it.next().is_none()
+}
+
+test "edid_document_view_other_extension_tag_and_invalid_cta_offset_in_doc" {
+    let w: EdidWriter = EdidWriter.new()
+    w.write_base(BaseBlockSpec {})?
+    let vtb: [u8; 128] = [0u8; 128]
+    vtb[0u64] = EXT_TAG_VTB
+    vtb[1u64] = 0x01u8
+    w.add_raw_extension(vtb)?
+    let doc: EdidDocumentView = EdidDocumentView.parse(w.view_of())?
+    assert doc.extension(0u64) is .Some(.Other { tag: 0x10u8, .. })
+    assert doc.cta_extension(0u64).is_none()
+
+    // Now craft a 256B buffer where extension 0 is CTA-861 with illegal dtd_offset = 3
+    let bad: [u8; 256] = CARD0_DP_3
+    bad[130u64] = 3u8
+    bad[255u64] = compute_block_checksum(bad[128u64..255u64])
+    let r: Result<EdidDocumentView, EdidError> = try { EdidDocumentView.parse(bad)? }
+    assert r is .Err(.InvalidCtaDtdOffset { dtd_offset: 3u8 })
+}
+
+test "edid_writer_raw_descriptor_and_unspecified_text_roundtrip" {
+    let raw_desc: [u8; 18] = [
+        0u8, 0u8, 0u8, 0x05u8, 0u8,
+        10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8, 90u8, 100u8, 110u8, 120u8, 130u8,
+    ]
+    let note: [u8; 9] = [0x43u8, 0x41u8, 0x4Cu8, 0x49u8, 0x42u8, 0x20u8, 0x44u8, 0x36u8, 0x35u8] // "CALIB D65"
+    let blk: [u8; 128] = [0u8; 128]
+    let _ = SliceEdidWriter.write_base_block(mut blk, BaseBlockSpec {
+        descriptors: [
+            .DetailedTiming(sample_1080p60_dtd()),
+            .UnspecifiedText(note),
+            .Raw(raw_desc),
+            .Dummy,
+        ],
+    })?
+    let view: EdidBlockView = EdidBlockView.parse(blk)?
+    assert view.product_name().is_none()
+    assert view.serial_string().is_none()
+    assert view.range_limits().is_none()
+    match view.descriptor(1u64) {
+        .Some(.Monitor(.UnspecifiedText(tv))) => assert tv.to_str() == "CALIB D65",
+        _ => assert false,
+    }
+    match view.descriptor(2u64) {
+        .Some(.Monitor(.ManufacturerDefined { tag: 5u8, payload })) => {
+            assert payload[0u64] == 10u8 && payload[12u64] == 130u8
+        }
+        _ => assert false,
+    }
+}
+
+test "writer_validation_chromaticity_year_raw_desc_and_short_extension" {
+    let blk: [u8; 128] = [0u8; 128]
+    // Year < 1990 rejected
+    let r_yr: Result<u64, EdidError> = try {
+        SliceEdidWriter.write_base_block(mut blk, BaseBlockSpec { manufacture_year: 1989u16 })?
+    }
+    assert r_yr is .Err(.InvalidTimingParameter)
+
+    // Chromaticity > 1023 rejected
+    let r_ch: Result<(), EdidError> = try {
+        encode_chromaticity_into(mut blk, 0u64, Chromaticity {
+            red_x_raw: 1024u16, red_y_raw: 0u16, green_x_raw: 0u16, green_y_raw: 0u16,
+            blue_x_raw: 0u16, blue_y_raw: 0u16, white_x_raw: 0u16, white_y_raw: 0u16,
+        })?
+    }
+    assert r_ch is .Err(.InvalidTimingParameter)
+
+    // Chromaticity buffer too small
+    let tiny5: [u8; 5] = [0u8; 5]
+    let r_ch_buf: Result<(), EdidError> = try {
+        encode_chromaticity_into(mut tiny5, 0u64, Chromaticity {
+            red_x_raw: 0u16, red_y_raw: 0u16, green_x_raw: 0u16, green_y_raw: 0u16,
+            blue_x_raw: 0u16, blue_y_raw: 0u16, white_x_raw: 0u16, white_y_raw: 0u16,
+        })?
+    }
+    assert r_ch_buf is .Err(.BufferTooSmall { needed: 10u64, available: 5u64 })
+
+    // Raw descriptor != 18B rejected
+    let r_raw: Result<u64, EdidError> = try {
+        SliceEdidWriter.write_base_block(mut blk, BaseBlockSpec {
+            descriptors: [.Raw([0u8; 10]), .Dummy, .Dummy, .Dummy],
+        })?
+    }
+    assert r_raw is .Err(.InvalidTimingParameter)
+
+    // add_raw_extension < 128B rejected
+    let w: EdidWriter = EdidWriter.new()
+    w.write_base(BaseBlockSpec {})?
+    let r_ext: Result<(), EdidError> = try { w.add_raw_extension([0u8; 64])? }
+    assert r_ext is .Err(.Truncated { needed: 128u64, available: 64u64 })
+}
+
+test "cta_writer_short_destination_and_truncated_cta_parse" {
+    let short64: [u8; 64] = [0u8; 64]
+    let r1: Result<u64, EdidError> = try { SliceEdidWriter.write_cta_block(mut short64, CtaBlockSpec {})? }
+    assert r1 is .Err(.BufferTooSmall { needed: 128u64, available: 64u64 })
+
+    let r2: Result<CtaExtensionView, EdidError> = try { CtaExtensionView.parse(short64)? }
+    assert r2 is .Err(.Truncated { needed: 128u64, available: 64u64 })
+
+    let bad_cs: [u8; 128] = [0u8; 128]
+    bad_cs[0u64] = EXT_TAG_CTA_861
+    bad_cs[127u64] = 0x55u8
+    let r3: Result<CtaExtensionView, EdidError> = try { CtaExtensionView.parse(bad_cs)? }
+    assert r3 is .Err(.InvalidChecksum { block_index: 1u8, .. })
+}
+
+test "cta_svd_extended_vic_boundaries" {
+    // 1..64 non-native, 129..192 native, 65..127 and 193..253 non-native extended VICs
+    assert decode_cta_svd(16u8) == CtaShortVideoDescriptor { vic: 16u8, native: false }
+    assert decode_cta_svd(144u8) == CtaShortVideoDescriptor { vic: 16u8, native: true }
+    assert decode_cta_svd(97u8) == CtaShortVideoDescriptor { vic: 97u8, native: false }
+    assert decode_cta_svd(193u8) == CtaShortVideoDescriptor { vic: 193u8, native: false }
+    assert decode_cta_svd(219u8) == CtaShortVideoDescriptor { vic: 219u8, native: false }
+}
+
+test "scan_edid_summary_on_no_extension_analog_monitor" {
+    let sum: EdidSummary = scan_edid_summary(CARD0_VGA_1)?
+    assert sum.manufacturer == [0x53u8, 0x41u8, 0x4Du8]
+    assert sum.product_code == 596u16
+    assert sum.edid_version == 1u8 && sum.edid_revision == 3u8
+    assert !sum.is_digital
+    assert sum.preferred_h == 1680u16 && sum.preferred_v == 1050u16
+    assert sum.dtd_count == 1u8
+    assert sum.standard_timing_count == 4u8
+    assert sum.established_timing_count > 10u8
+    assert sum.extension_count == 0u8 && sum.cta_extension_count == 0u8
+    assert !sum.has_hdmi && !sum.has_hdr10 && !sum.has_basic_audio
+}

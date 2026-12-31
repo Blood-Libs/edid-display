@@ -1,0 +1,403 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across every parser,
+/// iterator, summary scanner, and `SliceEdidWriter` path, plus `std.Tape`
+/// property tests and zero-trap fuzzing over arbitrary and mutated byte streams.
+namespace edid_display
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_base_parse_and_cp437(raw: [u8]) -> u64 fails { EdidError } {
+    let blk: EdidBlockView = EdidBlockView.parse(raw)?
+    let h: EdidHeader = blk.header()
+    let d: DisplayParams = blk.display_params()
+    let c: Chromaticity = blk.chromaticity()
+    let e: EstablishedTimings = blk.established_timings()
+    let acc: u64 = h.manufacturer[0u64].to_u64()
+        + h.product_code.to_u64()
+        + h.serial_number.to_u64()
+        + h.manufacture_year.to_u64()
+        + d.video_input_raw.to_u64()
+        + c.red_x_raw.to_u64()
+        + c.white_y_raw.to_u64()
+        + e.raw_24bit().to_u64()
+
+    let sit: StandardTimingIter = blk.standard_timings()
+    loop {
+        let .Some(st) = sit.next() else { break }
+        acc += st.h_active.to_u64() + st.v_active.to_u64() + st.refresh_rate_hz.to_u64()
+    }
+
+    let utf8_buf: [u8; 40] = [0u8; 40]
+    let dit: DescriptorIter = blk.descriptors()
+    loop {
+        let .Some(desc) = dit.next() else { break }
+        match desc {
+            .DetailedTiming(dtd) => {
+                acc += dtd.pixel_clock_khz().to_u64()
+                    + dtd.h_active.to_u64()
+                    + dtd.v_active.to_u64()
+                    + dtd.refresh_rate_mhz().to_u64()
+            }
+            .Monitor(m) => match m {
+                .ProductName(tv) => {
+                    let n: u64 = tv.write_cp437_utf8_into(mut utf8_buf)?
+                    acc += n + (if n > 0u64 { utf8_buf[0u64].to_u64() } else { 0u64 })
+                }
+                .SerialNumber(tv) => {
+                    let n: u64 = tv.write_cp437_utf8_into(mut utf8_buf)?
+                    acc += n
+                }
+                .UnspecifiedText(tv) => {
+                    let n: u64 = tv.write_cp437_utf8_into(mut utf8_buf)?
+                    acc += n
+                }
+                .RangeLimits(rl) => {
+                    acc += rl.max_v_rate_hz.to_u64() + rl.max_pixel_clock_mhz.to_u64()
+                }
+                _ => { acc += 1u64 }
+            },
+        }
+    }
+    acc
+}
+
+test "budget_zero_alloc_edid_block_view_and_cp437_decode" {
+    let a1: u64 = zero_alloc_base_parse_and_cp437(CARD0_VGA_1)?
+    let a2: u64 = zero_alloc_base_parse_and_cp437(CARD0_EDP_1)?
+    let a3: u64 = zero_alloc_base_parse_and_cp437(CARD0_LVDS_1)?
+    assert a1 != 0u64 && a2 != 0u64 && a3 != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_document_cta_and_summary(raw: [u8]) -> u64 fails { EdidError } {
+    let doc: EdidDocumentView = EdidDocumentView.parse(raw)?
+    let sum: EdidSummary = scan_edid_summary(raw)?
+    let acc: u64 = sum.preferred_h.to_u64()
+        + sum.preferred_v.to_u64()
+        + sum.preferred_refresh_mhz.to_u64()
+        + sum.cta_vic_count.to_u64()
+        + sum.cta_audio_count.to_u64()
+        + doc.block_count()
+
+    let ei: u64 = 0u64
+    while ei < doc.extension_count().to_u64() {
+        if doc.cta_extension(ei) is .Some(cta) {
+            let parsed_direct: CtaExtensionView = CtaExtensionView.parse(cta.raw)?
+            let dbit: CtaDataBlockIter = parsed_direct.data_blocks()
+            loop {
+                let .Some(b) = dbit.next() else { break }
+                match b {
+                    .Audio(a) => { acc += a.sad_count() }
+                    .Video(v) => { acc += v.svd_count() }
+                    .VendorSpecific(vs) => { acc += vs.oui.to_u64() }
+                    .SpeakerAllocation(sa) => { acc += sa.byte0.to_u64() }
+                    .Extended(_) => { acc += 7u64 }
+                    _ => { acc += 1u64 }
+                }
+            }
+            let cdit: CtaDtdIter = parsed_direct.dtds()
+            loop {
+                let .Some(d) = cdit.next() else { break }
+                acc += d.h_active.to_u64() + d.refresh_rate_mhz().to_u64()
+            }
+        }
+        ei += 1u64
+    }
+    acc
+}
+
+test "budget_zero_alloc_document_cta_extension_and_scan_summary" {
+    let acc: u64 = zero_alloc_document_cta_and_summary(CARD0_DP_3)?
+    assert acc != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_slice_writer_roundtrip() -> u64 fails { EdidError } {
+    let doc_buf: [u8; 256] = [0u8; 256]
+    let pname: [u8; 8] = [0x50u8, 0x72u8, 0x6Fu8, 0x20u8, 0x33u8, 0x32u8, 0x34u8, 0x4Bu8] // "Pro 324K"
+    let dtd: DetailedTimingDescriptor = DetailedTimingDescriptor {
+        pixel_clock_10khz: 53325u16,
+        h_active: 3840u16,
+        h_blank: 160u16,
+        v_active: 2160u16,
+        v_blank: 62u16,
+        h_front_porch: 48u16,
+        h_sync_width: 32u16,
+        v_front_porch: 3u8,
+        v_sync_width: 5u8,
+        h_size_mm: 697u16,
+        v_size_mm: 392u16,
+        h_border: 0u8,
+        v_border: 0u8,
+        flags: 0x1Eu8,
+    }
+    let _ = SliceEdidWriter.write_base_block(mut doc_buf[0u64..128u64], BaseBlockSpec {
+        manufacturer: [0x44u8, 0x45u8, 0x4Cu8],
+        product_code: 0xD04Bu16,
+        serial_number: 998877u32,
+        descriptors: [.DetailedTiming(dtd), .ProductName(pname), .Dummy, .Dummy],
+        extension_count: 1u8,
+    })?
+
+    let svds: [CtaShortVideoDescriptor; 2] = [
+        CtaShortVideoDescriptor { vic: 97u8, native: false },
+        CtaShortVideoDescriptor { vic: 16u8, native: true },
+    ]
+    let sads: [CtaShortAudioDescriptor; 1] = [
+        CtaShortAudioDescriptor { format_code: 1u8, max_channels: 2u8, sample_rates_mask: 0x07u8, detail_byte: 0x07u8 },
+    ]
+    let _ = SliceEdidWriter.write_cta_block(mut doc_buf[128u64..256u64], CtaBlockSpec {
+        video_svds: svds,
+        audio_sads: sads,
+        hdmi_14: .Some((0x1000u16, 300u16)),
+        hdmi_forum: .Some((1u8, 600u16, true, true)),
+        hdr_static_metadata: .Some(CtaHdrStaticMetadata {
+            eotf_mask: 0x0Du8,
+            descriptors_mask: 0x01u8,
+            max_luminance_raw: 120u8,
+            max_frame_avg_luminance_raw: 90u8,
+            min_luminance_raw: 5u8,
+        }),
+    })?
+
+    let sum: EdidSummary = scan_edid_summary(doc_buf)?
+    sum.preferred_h.to_u64() + sum.preferred_v.to_u64() + sum.cta_vic_count.to_u64()
+        + (if sum.has_hdmi_forum && sum.has_hdr10 { 1000u64 } else { 0u64 })
+}
+
+test "budget_zero_alloc_slice_edid_writer_base_and_cta_roundtrip" {
+    let acc: u64 = zero_alloc_slice_writer_roundtrip()?
+    assert acc == 3840u64 + 2160u64 + 2u64 + 1000u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. Property Tests (`std.Tape`)
+// ---------------------------------------------------------------------------
+
+test "property_pnp_id_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..64u64 {
+        let code: [u8; 3] = [
+            (0x41u64 + t.pick(26u64)).to_u8(),
+            (0x41u64 + t.pick(26u64)).to_u8(),
+            (0x41u64 + t.pick(26u64)).to_u8(),
+        ]
+        let raw_be: u16 = encode_pnp_id(code)?
+        assert (raw_be & 0x8000u16) == 0u16
+        assert decode_pnp_id(raw_be) == code
+    }
+}
+
+test "property_chromaticity_10bit_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let buf: [u8; 10] = [0u8; 10]
+    let blk: [u8; 128] = [0u8; 128]
+    for _ in 0u64..48u64 {
+        let c: Chromaticity = Chromaticity {
+            red_x_raw: t.pick(1024u64).to_u16(),
+            red_y_raw: t.pick(1024u64).to_u16(),
+            green_x_raw: t.pick(1024u64).to_u16(),
+            green_y_raw: t.pick(1024u64).to_u16(),
+            blue_x_raw: t.pick(1024u64).to_u16(),
+            blue_y_raw: t.pick(1024u64).to_u16(),
+            white_x_raw: t.pick(1024u64).to_u16(),
+            white_y_raw: t.pick(1024u64).to_u16(),
+        }
+        encode_chromaticity_into(mut buf, 0u64, c)?
+        let _ = SliceEdidWriter.write_base_block(mut blk, BaseBlockSpec { chromaticity: c })?
+        let parsed: Chromaticity = EdidBlockView.parse(blk)?.chromaticity()
+        assert parsed == c
+    }
+}
+
+test "property_dtd_bitfields_encode_decode_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let slot: [u8; 18] = [0u8; 18]
+    for _ in 0u64..64u64 {
+        let d: DetailedTimingDescriptor = DetailedTimingDescriptor {
+            pixel_clock_10khz: (1u64 + t.pick(65535u64)).to_u16(),
+            h_active: t.pick(4096u64).to_u16(),
+            h_blank: t.pick(4096u64).to_u16(),
+            v_active: t.pick(4096u64).to_u16(),
+            v_blank: t.pick(4096u64).to_u16(),
+            h_front_porch: t.pick(1024u64).to_u16(),
+            h_sync_width: t.pick(1024u64).to_u16(),
+            v_front_porch: t.pick(64u64).to_u8(),
+            v_sync_width: t.pick(64u64).to_u8(),
+            h_size_mm: t.pick(4096u64).to_u16(),
+            v_size_mm: t.pick(4096u64).to_u16(),
+            h_border: t.pick(256u64).to_u8(),
+            v_border: t.pick(256u64).to_u8(),
+            flags: t.pick(256u64).to_u8(),
+        }
+        encode_dtd_into(mut slot, 0u64, d)?
+        let out: DetailedTimingDescriptor = DetailedTimingDescriptor.parse(slot)?
+        assert out == d
+    }
+}
+
+test "property_full_base_plus_cta_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let doc_buf: [u8; 256] = [0u8; 256]
+    for _ in 0u64..32u64 {
+        let mfg: [u8; 3] = [
+            (0x41u64 + t.pick(26u64)).to_u8(),
+            (0x41u64 + t.pick(26u64)).to_u8(),
+            (0x41u64 + t.pick(26u64)).to_u8(),
+        ]
+        let prod: u16 = t.pick(65536u64).to_u16()
+        let ser: u32 = t.pick(0x1_0000_0000u64).to_u32()
+        let yr: u16 = (1990u64 + t.pick(60u64)).to_u16()
+        let dtd: DetailedTimingDescriptor = DetailedTimingDescriptor {
+            pixel_clock_10khz: (5000u64 + t.pick(55000u64)).to_u16(),
+            h_active: (640u64 + t.pick(3200u64)).to_u16(),
+            h_blank: (80u64 + t.pick(400u64)).to_u16(),
+            v_active: (480u64 + t.pick(1700u64)).to_u16(),
+            v_blank: (20u64 + t.pick(100u64)).to_u16(),
+            h_front_porch: (16u64 + t.pick(128u64)).to_u16(),
+            h_sync_width: (16u64 + t.pick(96u64)).to_u16(),
+            v_front_porch: (1u64 + t.pick(15u64)).to_u8(),
+            v_sync_width: (2u64 + t.pick(10u64)).to_u8(),
+            h_size_mm: (200u64 + t.pick(800u64)).to_u16(),
+            v_size_mm: (150u64 + t.pick(500u64)).to_u16(),
+            h_border: 0u8,
+            v_border: 0u8,
+            flags: 0x1Eu8,
+        }
+        let has_hdr: bool = t.pick(2u64) == 1u64
+        let _ = SliceEdidWriter.write_base_block(mut doc_buf[0u64..128u64], BaseBlockSpec {
+            manufacturer: mfg,
+            product_code: prod,
+            serial_number: ser,
+            manufacture_year: yr,
+            descriptors: [.DetailedTiming(dtd), .Dummy, .Dummy, .Dummy],
+            extension_count: 1u8,
+        })?
+        let _ = SliceEdidWriter.write_cta_block(mut doc_buf[128u64..256u64], CtaBlockSpec {
+            hdmi_14: .Some((0x1000u16, 300u16)),
+            hdr_static_metadata: if has_hdr {
+                .Some(CtaHdrStaticMetadata {
+                    eotf_mask: 0x04u8,
+                    descriptors_mask: 0x01u8,
+                    max_luminance_raw: 0u8,
+                    max_frame_avg_luminance_raw: 0u8,
+                    min_luminance_raw: 0u8,
+                })
+            } else {
+                .None
+            },
+        })?
+
+        let doc: EdidDocumentView = EdidDocumentView.parse(doc_buf)?
+        let hdr: EdidHeader = doc.base.header()
+        assert hdr.manufacturer == mfg && hdr.product_code == prod && hdr.serial_number == ser && hdr.manufacture_year == yr
+        let sum: EdidSummary = scan_edid_summary(doc_buf)?
+        assert sum.preferred_h == dtd.h_active && sum.preferred_v == dtd.v_active
+        assert sum.has_hdmi && sum.has_hdr10 == has_hdr
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Tests (`std.Tape`)
+// ---------------------------------------------------------------------------
+
+test "fuzz_zero_traps_arbitrary_bytes_base_cta_and_document" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..64u64 {
+        let len: u64 = t.pick(520u64)
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        let i: u64 = 0u64
+        while i < len {
+            buf.push(t.pick(256u64).to_u8())
+            i += 1u64
+        }
+        let sl: [u8] = buf.view_of()
+        let _ = try { EdidBlockView.parse(sl)? }
+        let _ = try { CtaExtensionView.parse(sl)? }
+        let _ = try { EdidDocumentView.parse(sl)? }
+        let _ = try { scan_edid_summary(sl)? }
+        let _ = try { parse_descriptor_slot(sl)? }
+    }
+}
+
+test "fuzz_zero_traps_mutated_and_truncated_real_edids" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..64u64 {
+        let m: [u8; 256] = CARD0_DP_3
+        let flips: u64 = 1u64 + t.pick(12u64)
+        let f: u64 = 0u64
+        while f < flips {
+            m[t.pick(256u64)] = t.pick(256u64).to_u8()
+            f += 1u64
+        }
+        // Re-fix checksums half the time to reach deep CTA/descriptor branches
+        if t.pick(2u64) == 1u64 {
+            m[127u64] = compute_block_checksum(m[0u64..127u64])
+            m[255u64] = compute_block_checksum(m[128u64..255u64])
+        }
+        let cut: u64 = t.pick(257u64)
+        let sl: [u8] = m[0u64..cut]
+        let _ = try { scan_edid_summary(sl)? }
+        if cut >= 128u64 {
+            let _ = try {
+                let cta: CtaExtensionView = CtaExtensionView.parse(m[128u64..256u64])?
+                let dbit: CtaDataBlockIter = cta.data_blocks()
+                loop {
+                    let .Some(_) = dbit.next() else { break }
+                }
+                let cdit: CtaDtdIter = cta.dtds()
+                loop {
+                    let .Some(_) = cdit.next() else { break }
+                }
+            }
+        }
+    }
+}
+
+test "property_standard_timing_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..64u64 {
+        let b0: u8 = t.pick(256u64).to_u8()
+        let b1: u8 = t.pick(256u64).to_u8()
+        if (b0 == 0x01u8 && b1 == 0x01u8) || (b0 == 0x00u8 && b1 == 0x00u8) {
+            assert StandardTiming.parse_pair(b0, b1, 1u8, 4u8).is_none()
+        } else {
+            let st: StandardTiming = StandardTiming.parse_pair(b0, b1, 1u8, 4u8) ?? fail EdidError.InvalidTimingParameter
+            let enc: [u8; 2] = st.encode()?
+            assert enc[0u64] == b0 && enc[1u64] == b1
+        }
+    }
+}
+
+test "property_range_limits_roundtrip_including_high_refresh" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let blk: [u8; 128] = [0u8; 128]
+    for _ in 0u64..48u64 {
+        let min_v: u16 = (24u64 + t.pick(276u64)).to_u16()
+        let max_v: u16 = min_v + t.pick(210u64).to_u16()
+        let min_h: u16 = (15u64 + t.pick(270u64)).to_u16()
+        let max_h: u16 = min_h + t.pick(220u64).to_u16()
+        let pclk: u16 = (10u64 * (1u64 + t.pick(250u64))).to_u16()
+        let rl_in: RangeLimitsDescriptor = RangeLimitsDescriptor {
+            min_v_rate_hz: min_v,
+            max_v_rate_hz: max_v,
+            min_h_rate_khz: min_h,
+            max_h_rate_khz: max_h,
+            max_pixel_clock_mhz: pclk,
+            timing_support_flag: 0x01u8,
+            offset_flags: 0u8,
+        }
+        let _ = SliceEdidWriter.write_base_block(mut blk, BaseBlockSpec {
+            descriptors: [.RangeLimits(rl_in), .Dummy, .Dummy, .Dummy],
+        })?
+        let out: RangeLimitsDescriptor = EdidBlockView.parse(blk)?.range_limits() ?? fail EdidError.InvalidTimingParameter
+        assert out.min_v_rate_hz == min_v && out.max_v_rate_hz == max_v
+        assert out.min_h_rate_khz == min_h && out.max_h_rate_khz == max_h
+        assert out.max_pixel_clock_mhz == pclk
+    }
+}

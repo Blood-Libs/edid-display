@@ -1,0 +1,632 @@
+/// Canonical VESA E-EDID 1.3/1.4 & CTA-861 binary writers:
+/// - `SliceEdidWriter`: 100% zero-allocation writer targeting caller-owned `mut [u8]`
+///   (proven with `@budget(max_heap_allocs: 0)`).
+/// - `EdidWriter`: ergonomic `std.bytes.Bytes` document builder emitting 128-byte
+///   Base Blocks + N 128-byte CTA-861 Extension Blocks with automatic
+///   `extension_count` patching and mod-256 checksum finalization.
+namespace edid_display
+
+// ---------------------------------------------------------------------------
+// 1. Descriptor & Block Encoding Specs (`@derive(Copy)` where zero-alloc)
+// ---------------------------------------------------------------------------
+
+/// Specification for writing a single 18-byte descriptor slot (zero-alloc `@derive(Copy)`).
+@derive(Copy)
+pub enum DescriptorSpec {
+    /// 18-byte Detailed Timing Descriptor.
+    DetailedTiming(DetailedTimingDescriptor)
+    /// `0xFC` Display Product Name (ASCII/CP437 bytes, max 13B, padded with `0x0A` + `0x20`).
+    ProductName([u8])
+    /// `0xFF` Display Product Serial Number (max 13B, padded with `0x0A` + `0x20`).
+    SerialNumber([u8])
+    /// `0xFE` Unspecified Alphanumeric Text (max 13B, padded with `0x0A` + `0x20`).
+    UnspecifiedText([u8])
+    /// `0xFD` Display Range Limits (with EDID 1.4 +255 offset support).
+    RangeLimits(RangeLimitsDescriptor)
+    /// `0x10` Dummy Descriptor (13 zero bytes).
+    Dummy
+    /// Raw 18-byte verbatim descriptor payload.
+    Raw([u8])
+}
+
+/// Complete specification for encoding a 128-byte VESA E-EDID 1.3/1.4 Base Block.
+pub struct BaseBlockSpec {
+    pub manufacturer: [u8; 3] = [0x44u8, 0x45u8, 0x4Cu8], // "DEL"
+    pub product_code: u16 = 0x1000u16,
+    pub serial_number: u32 = 0u32,
+    pub manufacture_week: u8 = 1u8,
+    pub manufacture_year: u16 = 2026u16,
+    pub edid_version: u8 = 1u8,
+    pub edid_revision: u8 = 4u8,
+    pub display: DisplayParams = DisplayParams {
+        video_input_raw: 0xA5u8,
+        max_h_cm: 60u8,
+        max_v_cm: 34u8,
+        gamma_raw: 120u8,
+        features_raw: 0x0Eu8,
+    },
+    pub chromaticity: Chromaticity = Chromaticity {
+        red_x_raw: 655u16,
+        red_y_raw: 338u16,
+        green_x_raw: 307u16,
+        green_y_raw: 614u16,
+        blue_x_raw: 154u16,
+        blue_y_raw: 61u16,
+        white_x_raw: 320u16,
+        white_y_raw: 337u16,
+    },
+    pub established: EstablishedTimings = EstablishedTimings {
+        byte1: 0u8,
+        byte2: 0u8,
+        byte3: 0u8,
+    },
+    pub standard_timings: [Option<StandardTiming>; 8] = [
+        .None, .None, .None, .None, .None, .None, .None, .None,
+    ],
+    pub descriptors: [DescriptorSpec; 4] = [.Dummy, .Dummy, .Dummy, .Dummy],
+    pub extension_count: u8 = 0u8,
+}
+
+/// Complete specification for encoding a 128-byte CTA-861 Extension Block.
+pub struct CtaBlockSpec {
+    pub revision: u8 = 3u8,
+    pub underscan: bool = true,
+    pub basic_audio: bool = true,
+    pub ycbcr444: bool = true,
+    pub ycbcr422: bool = true,
+    pub native_dtd_count: u8 = 1u8,
+    /// Optional slice of Short Audio Descriptors (tag 1).
+    pub audio_sads: [CtaShortAudioDescriptor] = [],
+    /// Optional slice of Short Video Descriptors (tag 2).
+    pub video_svds: [CtaShortVideoDescriptor] = [],
+    /// Optional HDMI 1.4 VSDB (`00-0C-03`): CEC address (`u16` BE) and max TMDS MHz (`0` = omit).
+    pub hdmi_14: Option<(u16, u16)> = .None,
+    /// Optional HDMI Forum VSDB (`C4-5D-D8`): `(version, max_tmds_mhz, scdc_present, vrr)`.
+    pub hdmi_forum: Option<(u8, u16, bool, bool)> = .None,
+    /// Optional Speaker Allocation Data Block (tag 4).
+    pub speaker_allocation: Option<CtaSpeakerAllocation> = .None,
+    /// Optional Extended Colorimetry Data Block (`tag 7, ext 0x05`).
+    pub colorimetry: Option<CtaColorimetry> = .None,
+    /// Optional Extended HDR Static Metadata Data Block (`tag 7, ext 0x06`).
+    pub hdr_static_metadata: Option<CtaHdrStaticMetadata> = .None,
+    /// Optional Extended Video Capability Data Block (`tag 7, ext 0x00`).
+    pub video_capability: Option<CtaVideoCapability> = .None,
+    /// Optional trailing Detailed Timing Descriptors.
+    pub dtds: [DetailedTimingDescriptor] = [],
+}
+
+// ---------------------------------------------------------------------------
+// 2. Low-Level Zero-Alloc Bitfield Encoders
+// ---------------------------------------------------------------------------
+
+/// Encode 10-bit CIE 1931 chromaticity coordinates into `dst[at..at+10]`.
+pub fn encode_chromaticity_into(mut dst: [u8], at: u64, c: Chromaticity) fails { EdidError } {
+    if at + 10u64 > dst.len() {
+        fail .BufferTooSmall { needed: at + 10u64, available: dst.len() }
+    }
+    if c.red_x_raw > 1023u16 || c.red_y_raw > 1023u16
+        || c.green_x_raw > 1023u16 || c.green_y_raw > 1023u16
+        || c.blue_x_raw > 1023u16 || c.blue_y_raw > 1023u16
+        || c.white_x_raw > 1023u16 || c.white_y_raw > 1023u16
+    {
+        fail .InvalidTimingParameter
+    }
+    dst[at] = (((c.red_x_raw & 0x03u16) << 6u16)
+        | ((c.red_y_raw & 0x03u16) << 4u16)
+        | ((c.green_x_raw & 0x03u16) << 2u16)
+        | (c.green_y_raw & 0x03u16)).to_u8()
+    dst[at + 1u64] = (((c.blue_x_raw & 0x03u16) << 6u16)
+        | ((c.blue_y_raw & 0x03u16) << 4u16)
+        | ((c.white_x_raw & 0x03u16) << 2u16)
+        | (c.white_y_raw & 0x03u16)).to_u8()
+    dst[at + 2u64] = (c.red_x_raw >> 2u16).to_u8()
+    dst[at + 3u64] = (c.red_y_raw >> 2u16).to_u8()
+    dst[at + 4u64] = (c.green_x_raw >> 2u16).to_u8()
+    dst[at + 5u64] = (c.green_y_raw >> 2u16).to_u8()
+    dst[at + 6u64] = (c.blue_x_raw >> 2u16).to_u8()
+    dst[at + 7u64] = (c.blue_y_raw >> 2u16).to_u8()
+    dst[at + 8u64] = (c.white_x_raw >> 2u16).to_u8()
+    dst[at + 9u64] = (c.white_y_raw >> 2u16).to_u8()
+}
+
+/// Encode an 18-byte Detailed Timing Descriptor into `dst[at..at+18]`.
+pub fn encode_dtd_into(mut dst: [u8], at: u64, d: DetailedTimingDescriptor) fails { EdidError } {
+    if at + EDID_DESCRIPTOR_LEN > dst.len() {
+        fail .BufferTooSmall { needed: at + EDID_DESCRIPTOR_LEN, available: dst.len() }
+    }
+    if d.pixel_clock_10khz == 0u16
+        || d.h_active > 4095u16 || d.h_blank > 4095u16
+        || d.v_active > 4095u16 || d.v_blank > 4095u16
+        || d.h_front_porch > 1023u16 || d.h_sync_width > 1023u16
+        || d.v_front_porch > 63u8 || d.v_sync_width > 63u8
+        || d.h_size_mm > 4095u16 || d.v_size_mm > 4095u16
+    {
+        fail .InvalidTimingParameter
+    }
+    dst[at] = (d.pixel_clock_10khz & 0xFFu16).to_u8()
+    dst[at + 1u64] = (d.pixel_clock_10khz >> 8u16).to_u8()
+    dst[at + 2u64] = (d.h_active & 0xFFu16).to_u8()
+    dst[at + 3u64] = (d.h_blank & 0xFFu16).to_u8()
+    dst[at + 4u64] = ((((d.h_active >> 8u16) & 0x0Fu16) << 4u16) | ((d.h_blank >> 8u16) & 0x0Fu16)).to_u8()
+    dst[at + 5u64] = (d.v_active & 0xFFu16).to_u8()
+    dst[at + 6u64] = (d.v_blank & 0xFFu16).to_u8()
+    dst[at + 7u64] = ((((d.v_active >> 8u16) & 0x0Fu16) << 4u16) | ((d.v_blank >> 8u16) & 0x0Fu16)).to_u8()
+    dst[at + 8u64] = (d.h_front_porch & 0xFFu16).to_u8()
+    dst[at + 9u64] = (d.h_sync_width & 0xFFu16).to_u8()
+    dst[at + 10u64] = (((d.v_front_porch & 0x0Fu8) << 4u8) | (d.v_sync_width & 0x0Fu8))
+    dst[at + 11u64] = ((((d.h_front_porch >> 8u16) & 0x03u16) << 6u16)
+        | (((d.h_sync_width >> 8u16) & 0x03u16) << 4u16)
+        | (((d.v_front_porch >> 4u8) & 0x03u8).to_u16() << 2u16)
+        | ((d.v_sync_width >> 4u8) & 0x03u8).to_u16()).to_u8()
+    dst[at + 12u64] = (d.h_size_mm & 0xFFu16).to_u8()
+    dst[at + 13u64] = (d.v_size_mm & 0xFFu16).to_u8()
+    dst[at + 14u64] = ((((d.h_size_mm >> 8u16) & 0x0Fu16) << 4u16) | ((d.v_size_mm >> 8u16) & 0x0Fu16)).to_u8()
+    dst[at + 15u64] = d.h_border
+    dst[at + 16u64] = d.v_border
+    dst[at + 17u64] = d.flags
+}
+
+/// Encode a VESA text Monitor Descriptor (`0xFC`/`0xFE`/`0xFF`) padded with `0x0A` + `0x20`.
+priv fn encode_text_descriptor_into(mut dst: [u8], at: u64, tag: u8, text: [u8]) fails { EdidError } {
+    if text.len() > 13u64 {
+        fail .InvalidTextLength { length: text.len() }
+    }
+    dst[at] = 0u8
+    dst[at + 1u64] = 0u8
+    dst[at + 2u64] = 0u8
+    dst[at + 3u64] = tag
+    dst[at + 4u64] = 0u8
+    let i: u64 = 0u64
+    while i < text.len() {
+        dst[at + 5u64 + i] = text[i]
+        i += 1u64
+    }
+    if i < 13u64 {
+        dst[at + 5u64 + i] = 0x0Au8
+        i += 1u64
+        while i < 13u64 {
+            dst[at + 5u64 + i] = 0x20u8
+            i += 1u64
+        }
+    }
+}
+
+/// Encode a `DescriptorSpec` into `dst[at..at+18]`.
+priv fn encode_descriptor_into(mut dst: [u8], at: u64, spec: DescriptorSpec) fails { EdidError } {
+    match spec {
+        .DetailedTiming(d) => encode_dtd_into(mut dst, at, d)?,
+        .ProductName(t) => encode_text_descriptor_into(mut dst, at, TAG_PRODUCT_NAME, t)?,
+        .SerialNumber(t) => encode_text_descriptor_into(mut dst, at, TAG_SERIAL_NUMBER, t)?,
+        .UnspecifiedText(t) => encode_text_descriptor_into(mut dst, at, TAG_UNSPECIFIED_TEXT, t)?,
+        .RangeLimits(rl) => {
+            if rl.min_v_rate_hz > 510u16 || rl.max_v_rate_hz > 510u16
+                || rl.min_h_rate_khz > 510u16 || rl.max_h_rate_khz > 510u16
+            {
+                fail .InvalidTimingParameter
+            }
+            let v_off: u8 = if rl.min_v_rate_hz > 255u16 {
+                3u8
+            } else if rl.max_v_rate_hz > 255u16 {
+                2u8
+            } else {
+                0u8
+            }
+            let h_off: u8 = if rl.min_h_rate_khz > 255u16 {
+                3u8
+            } else if rl.max_h_rate_khz > 255u16 {
+                2u8
+            } else {
+                0u8
+            }
+            let min_v_b: u8 = if v_off == 3u8 { (rl.min_v_rate_hz - 255u16).to_u8() } else { rl.min_v_rate_hz.to_u8() }
+            let max_v_b: u8 = if v_off >= 2u8 { (rl.max_v_rate_hz - 255u16).to_u8() } else { rl.max_v_rate_hz.to_u8() }
+            let min_h_b: u8 = if h_off == 3u8 { (rl.min_h_rate_khz - 255u16).to_u8() } else { rl.min_h_rate_khz.to_u8() }
+            let max_h_b: u8 = if h_off >= 2u8 { (rl.max_h_rate_khz - 255u16).to_u8() } else { rl.max_h_rate_khz.to_u8() }
+            dst[at] = 0u8
+            dst[at + 1u64] = 0u8
+            dst[at + 2u64] = 0u8
+            dst[at + 3u64] = TAG_RANGE_LIMITS
+            dst[at + 4u64] = (h_off << 2u8) | v_off
+            dst[at + 5u64] = min_v_b
+            dst[at + 6u64] = max_v_b
+            dst[at + 7u64] = min_h_b
+            dst[at + 8u64] = max_h_b
+            dst[at + 9u64] = (rl.max_pixel_clock_mhz / 10u16).to_u8()
+            dst[at + 10u64] = rl.timing_support_flag
+            dst[at + 11u64] = 0x0Au8
+            let pi: u64 = 12u64
+            while pi < 18u64 {
+                dst[at + pi] = 0x20u8
+                pi += 1u64
+            }
+        }
+        .Dummy => {
+            dst[at] = 0u8
+            dst[at + 1u64] = 0u8
+            dst[at + 2u64] = 0u8
+            dst[at + 3u64] = TAG_DUMMY
+            let di: u64 = 4u64
+            while di < 18u64 {
+                dst[at + di] = 0u8
+                di += 1u64
+            }
+        }
+        .Raw(raw) => {
+            if raw.len() != EDID_DESCRIPTOR_LEN {
+                fail .InvalidTimingParameter
+            }
+            let ri: u64 = 0u64
+            while ri < EDID_DESCRIPTOR_LEN {
+                dst[at + ri] = raw[ri]
+                ri += 1u64
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. SliceEdidWriter (100% Zero-Allocation Writer into Caller-Owned `mut [u8]`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation binary writer emitting canonical 128-byte EDID Base Blocks
+/// and 128-byte CTA-861 Extension Blocks into a caller-provided `mut [u8]`.
+@derive(Copy)
+pub struct SliceEdidWriter {}
+
+/// Encode a canonical 128-byte VESA E-EDID 1.3/1.4 Base Block into `dst[0..128]`
+/// and return `128`. Automatically encodes PNP 15-bit ID, 10-bit chromaticity,
+/// DTD bitfields, and mod-256 checksum byte at offset 127. **0 heap allocations.**
+pub fn SliceEdidWriter.write_base_block(mut dst: [u8], spec: BaseBlockSpec) -> u64 fails { EdidError } {
+    if dst.len() < EDID_BLOCK_LEN {
+        fail .BufferTooSmall { needed: EDID_BLOCK_LEN, available: dst.len() }
+    }
+    if spec.manufacture_year < 1990u16 || spec.manufacture_year > 2245u16 {
+        fail .InvalidTimingParameter
+    }
+    let pnp_be: u16 = encode_pnp_id(spec.manufacturer)?
+
+    // Fixed 8-byte header: 00 FF FF FF FF FF FF 00
+    dst[0u64] = 0x00u8
+    dst[1u64] = 0xFFu8
+    dst[2u64] = 0xFFu8
+    dst[3u64] = 0xFFu8
+    dst[4u64] = 0xFFu8
+    dst[5u64] = 0xFFu8
+    dst[6u64] = 0xFFu8
+    dst[7u64] = 0x00u8
+
+    // Identification header (8..20)
+    dst[8u64] = (pnp_be >> 8u16).to_u8()
+    dst[9u64] = (pnp_be & 0xFFu16).to_u8()
+    dst[10u64] = (spec.product_code & 0xFFu16).to_u8()
+    dst[11u64] = (spec.product_code >> 8u16).to_u8()
+    dst[12u64] = (spec.serial_number & 0xFFu32).to_u8()
+    dst[13u64] = ((spec.serial_number >> 8u32) & 0xFFu32).to_u8()
+    dst[14u64] = ((spec.serial_number >> 16u32) & 0xFFu32).to_u8()
+    dst[15u64] = ((spec.serial_number >> 24u32) & 0xFFu32).to_u8()
+    dst[16u64] = spec.manufacture_week
+    dst[17u64] = (spec.manufacture_year - 1990u16).to_u8()
+    dst[18u64] = spec.edid_version
+    dst[19u64] = spec.edid_revision
+
+    // Basic display params (20..25)
+    dst[20u64] = spec.display.video_input_raw
+    dst[21u64] = spec.display.max_h_cm
+    dst[22u64] = spec.display.max_v_cm
+    dst[23u64] = spec.display.gamma_raw
+    dst[24u64] = spec.display.features_raw
+
+    // Chromaticity (25..35)
+    encode_chromaticity_into(mut dst, EDID_CHROMATICITY_OFFSET, spec.chromaticity)?
+
+    // Established Timings (35..38)
+    dst[35u64] = spec.established.byte1
+    dst[36u64] = spec.established.byte2
+    dst[37u64] = spec.established.byte3
+
+    // Standard Timings (38..54)
+    let si: u64 = 0u64
+    while si < EDID_STD_TIMING_COUNT {
+        let off: u64 = EDID_STD_TIMING_OFFSET + si * 2u64
+        match spec.standard_timings[si] {
+            .Some(st) => {
+                let pair: [u8; 2] = st.encode()?
+                dst[off] = pair[0u64]
+                dst[off + 1u64] = pair[1u64]
+            }
+            .None => {
+                dst[off] = 0x01u8
+                dst[off + 1u64] = 0x01u8
+            }
+        }
+        si += 1u64
+    }
+
+    // 4 Descriptors (54..126)
+    let di: u64 = 0u64
+    while di < EDID_DESCRIPTOR_COUNT {
+        encode_descriptor_into(mut dst, EDID_DESCRIPTOR_OFFSET + di * EDID_DESCRIPTOR_LEN, spec.descriptors[di])?
+        di += 1u64
+    }
+
+    // Extension count & mod-256 checksum
+    dst[EDID_EXTENSION_COUNT_OFFSET] = spec.extension_count
+    dst[EDID_CHECKSUM_OFFSET] = compute_block_checksum(dst[0u64..EDID_CHECKSUM_OFFSET])
+    EDID_BLOCK_LEN
+}
+
+/// Encode a canonical 128-byte CTA-861 Extension Block into `dst[0..128]` and
+/// return `128`. Automatically computes `dtd_offset`, zero-pads remaining bytes,
+/// and sets the mod-256 checksum byte at offset 127. **0 heap allocations.**
+pub fn SliceEdidWriter.write_cta_block(mut dst: [u8], spec: CtaBlockSpec) -> u64 fails { EdidError } {
+    if dst.len() < EDID_BLOCK_LEN {
+        fail .BufferTooSmall { needed: EDID_BLOCK_LEN, available: dst.len() }
+    }
+    // Zero-fill 128-byte block first
+    let zi: u64 = 0u64
+    while zi < EDID_BLOCK_LEN {
+        dst[zi] = 0u8
+        zi += 1u64
+    }
+
+    dst[0u64] = EXT_TAG_CTA_861
+    dst[1u64] = spec.revision
+    let flags: u8 = (if spec.underscan { 0x80u8 } else { 0u8 })
+        | (if spec.basic_audio { 0x40u8 } else { 0u8 })
+        | (if spec.ycbcr444 { 0x20u8 } else { 0u8 })
+        | (if spec.ycbcr422 { 0x10u8 } else { 0u8 })
+        | (spec.native_dtd_count & 0x0Fu8)
+    dst[3u64] = flags
+
+    let pos: u64 = 4u64
+
+    // Video Data Block (tag 2)
+    if spec.video_svds.len() > 0u64 {
+        let n: u64 = spec.video_svds.len()
+        if n > 31u64 || pos + 1u64 + n > EDID_CHECKSUM_OFFSET {
+            fail .CtaBlockOverflow { needed: pos + 1u64 + n, max: EDID_CHECKSUM_OFFSET }
+        }
+        dst[pos] = (CTA_TAG_VIDEO << 5u8) | n.to_u8()
+        pos += 1u64
+        let vi: u64 = 0u64
+        while vi < n {
+            let svd: CtaShortVideoDescriptor = spec.video_svds[vi]
+            dst[pos] = if svd.native && svd.vic >= 1u8 && svd.vic <= 64u8 {
+                svd.vic | 0x80u8
+            } else {
+                svd.vic
+            }
+            pos += 1u64
+            vi += 1u64
+        }
+    }
+
+    // Audio Data Block (tag 1)
+    if spec.audio_sads.len() > 0u64 {
+        let byte_len: u64 = spec.audio_sads.len() * 3u64
+        if byte_len > 31u64 || pos + 1u64 + byte_len > EDID_CHECKSUM_OFFSET {
+            fail .CtaBlockOverflow { needed: pos + 1u64 + byte_len, max: EDID_CHECKSUM_OFFSET }
+        }
+        dst[pos] = (CTA_TAG_AUDIO << 5u8) | byte_len.to_u8()
+        pos += 1u64
+        let ai: u64 = 0u64
+        while ai < spec.audio_sads.len() {
+            let sad: CtaShortAudioDescriptor = spec.audio_sads[ai]
+            let ch_bits: u8 = if sad.max_channels > 0u8 { (sad.max_channels - 1u8) & 0x07u8 } else { 0u8 }
+            dst[pos] = ((sad.format_code & 0x0Fu8) << 3u8) | ch_bits
+            dst[pos + 1u64] = sad.sample_rates_mask & 0x7Fu8
+            dst[pos + 2u64] = sad.detail_byte
+            pos += 3u64
+            ai += 1u64
+        }
+    }
+
+    // Speaker Allocation Data Block (tag 4)
+    if spec.speaker_allocation is .Some(sa) {
+        if pos + 4u64 > EDID_CHECKSUM_OFFSET {
+            fail .CtaBlockOverflow { needed: pos + 4u64, max: EDID_CHECKSUM_OFFSET }
+        }
+        dst[pos] = (CTA_TAG_SPEAKER_ALLOCATION << 5u8) | 3u8
+        dst[pos + 1u64] = sa.byte0
+        dst[pos + 2u64] = sa.byte1
+        dst[pos + 3u64] = sa.byte2
+        pos += 4u64
+    }
+
+    // HDMI 1.4 Vendor-Specific Data Block (OUI 00-0C-03)
+    if spec.hdmi_14 is .Some((cec_addr, max_tmds_mhz)) {
+        let len: u64 = if max_tmds_mhz > 0u16 { 7u64 } else { 5u64 }
+        if pos + 1u64 + len > EDID_CHECKSUM_OFFSET {
+            fail .CtaBlockOverflow { needed: pos + 1u64 + len, max: EDID_CHECKSUM_OFFSET }
+        }
+        dst[pos] = (CTA_TAG_VENDOR_SPECIFIC << 5u8) | len.to_u8()
+        dst[pos + 1u64] = 0x03u8
+        dst[pos + 2u64] = 0x0Cu8
+        dst[pos + 3u64] = 0x00u8
+        dst[pos + 4u64] = (cec_addr >> 8u16).to_u8()
+        dst[pos + 5u64] = (cec_addr & 0xFFu16).to_u8()
+        if max_tmds_mhz > 0u16 {
+            dst[pos + 6u64] = 0x00u8
+            dst[pos + 7u64] = (max_tmds_mhz / 5u16).to_u8()
+        }
+        pos += 1u64 + len
+    }
+
+    // HDMI Forum Vendor-Specific Data Block (OUI C4-5D-D8)
+    if spec.hdmi_forum is .Some((ver, max_tmds_mhz, scdc, vrr)) {
+        let len: u64 = if vrr { 9u64 } else { 7u64 }
+        if pos + 1u64 + len > EDID_CHECKSUM_OFFSET {
+            fail .CtaBlockOverflow { needed: pos + 1u64 + len, max: EDID_CHECKSUM_OFFSET }
+        }
+        dst[pos] = (CTA_TAG_VENDOR_SPECIFIC << 5u8) | len.to_u8()
+        dst[pos + 1u64] = 0xD8u8
+        dst[pos + 2u64] = 0x5Du8
+        dst[pos + 3u64] = 0xC4u8
+        dst[pos + 4u64] = ver
+        dst[pos + 5u64] = (max_tmds_mhz / 5u16).to_u8()
+        dst[pos + 6u64] = if scdc { 0x80u8 } else { 0u8 }
+        dst[pos + 7u64] = 0u8
+        if vrr {
+            dst[pos + 8u64] = 0x40u8
+            dst[pos + 9u64] = 48u8
+        }
+        pos += 1u64 + len
+    }
+
+    // Extended: Video Capability (0x00)
+    if spec.video_capability is .Some(vc) {
+        if pos + 3u64 > EDID_CHECKSUM_OFFSET {
+            fail .CtaBlockOverflow { needed: pos + 3u64, max: EDID_CHECKSUM_OFFSET }
+        }
+        dst[pos] = (CTA_TAG_EXTENDED << 5u8) | 2u8
+        dst[pos + 1u64] = CTA_EXT_VIDEO_CAPABILITY
+        dst[pos + 2u64] = vc.flags
+        pos += 3u64
+    }
+
+    // Extended: Colorimetry (0x05)
+    if spec.colorimetry is .Some(cm) {
+        if pos + 4u64 > EDID_CHECKSUM_OFFSET {
+            fail .CtaBlockOverflow { needed: pos + 4u64, max: EDID_CHECKSUM_OFFSET }
+        }
+        dst[pos] = (CTA_TAG_EXTENDED << 5u8) | 3u8
+        dst[pos + 1u64] = CTA_EXT_COLORIMETRY
+        dst[pos + 2u64] = cm.flags0
+        dst[pos + 3u64] = cm.flags1
+        pos += 4u64
+    }
+
+    // Extended: HDR Static Metadata (0x06)
+    if spec.hdr_static_metadata is .Some(hm) {
+        let has_lum: bool = hm.max_luminance_raw != 0u8
+            || hm.max_frame_avg_luminance_raw != 0u8
+            || hm.min_luminance_raw != 0u8
+        let len: u64 = if has_lum { 6u64 } else { 3u64 }
+        if pos + 1u64 + len > EDID_CHECKSUM_OFFSET {
+            fail .CtaBlockOverflow { needed: pos + 1u64 + len, max: EDID_CHECKSUM_OFFSET }
+        }
+        dst[pos] = (CTA_TAG_EXTENDED << 5u8) | len.to_u8()
+        dst[pos + 1u64] = CTA_EXT_HDR_STATIC_METADATA
+        dst[pos + 2u64] = hm.eotf_mask
+        dst[pos + 3u64] = hm.descriptors_mask
+        if has_lum {
+            dst[pos + 4u64] = hm.max_luminance_raw
+            dst[pos + 5u64] = hm.max_frame_avg_luminance_raw
+            dst[pos + 6u64] = hm.min_luminance_raw
+        }
+        pos += 1u64 + len
+    }
+
+    // Set dtd_offset: 0 if no data blocks and no DTDs, else pos
+    if pos == 4u64 && spec.dtds.len() == 0u64 {
+        dst[2u64] = 0u8
+    } else {
+        dst[2u64] = pos.to_u8()
+        let di: u64 = 0u64
+        while di < spec.dtds.len() {
+            if pos + EDID_DESCRIPTOR_LEN > EDID_CHECKSUM_OFFSET {
+                fail .CtaBlockOverflow { needed: pos + EDID_DESCRIPTOR_LEN, max: EDID_CHECKSUM_OFFSET }
+            }
+            encode_dtd_into(mut dst, pos, spec.dtds[di])?
+            pos += EDID_DESCRIPTOR_LEN
+            di += 1u64
+        }
+    }
+
+    dst[EDID_CHECKSUM_OFFSET] = compute_block_checksum(dst[0u64..EDID_CHECKSUM_OFFSET])
+    EDID_BLOCK_LEN
+}
+
+// ---------------------------------------------------------------------------
+// 4. EdidWriter (Ergonomic Multi-Block `std.bytes.Bytes` Builder)
+// ---------------------------------------------------------------------------
+
+/// Multi-block EDID document builder backed by `std.bytes.Bytes`.
+/// Emits a 128-byte Base Block followed by zero or more 128-byte extension blocks,
+/// automatically updating the Base Block's `extension_count` (byte 126) and
+/// mod-256 checksum (byte 127) on finalization.
+pub struct EdidWriter {
+    priv buf: std.bytes.Bytes,
+    priv has_base: bool,
+    priv ext_count: u64,
+}
+
+/// Create a new empty `EdidWriter`.
+pub fn EdidWriter.new() -> EdidWriter {
+    EdidWriter {
+        buf: std.bytes.Bytes.with_capacity(256u64),
+        has_base: false,
+        ext_count: 0u64,
+    }
+}
+
+/// Write the 128-byte EDID Base Block (must be called first).
+pub fn EdidWriter.write_base(mut me: EdidWriter, spec: BaseBlockSpec) fails { EdidError } {
+    let blk: [u8; 128] = [0u8; 128]
+    let _ = SliceEdidWriter.write_base_block(mut blk, spec)?
+    me.buf.clear()
+    me.buf.push_bytes(blk)
+    me.has_base = true
+    me.ext_count = 0u64
+}
+
+/// Append a 128-byte CTA-861 Extension Block and update the Base Block header count + checksum.
+pub fn EdidWriter.add_cta_extension(mut me: EdidWriter, spec: CtaBlockSpec) fails { EdidError } {
+    if !me.has_base {
+        fail .InvalidHeader
+    }
+    if me.ext_count >= 255u64 {
+        fail .ExtensionCountOverflow { count: me.ext_count + 1u64 }
+    }
+    let blk: [u8; 128] = [0u8; 128]
+    let _ = SliceEdidWriter.write_cta_block(mut blk, spec)?
+    me.buf.push_bytes(blk)
+    me.ext_count += 1u64
+    me.patch_base_extension_count()
+}
+
+/// Append a raw 128-byte extension block (recomputing its mod-256 checksum at byte 127).
+pub fn EdidWriter.add_raw_extension(mut me: EdidWriter, raw_128: [u8]) fails { EdidError } {
+    if !me.has_base {
+        fail .InvalidHeader
+    }
+    if raw_128.len() < EDID_BLOCK_LEN {
+        fail .Truncated { needed: EDID_BLOCK_LEN, available: raw_128.len() }
+    }
+    if me.ext_count >= 255u64 {
+        fail .ExtensionCountOverflow { count: me.ext_count + 1u64 }
+    }
+    let blk: [u8; 128] = [0u8; 128]
+    let i: u64 = 0u64
+    while i < EDID_CHECKSUM_OFFSET {
+        blk[i] = raw_128[i]
+        i += 1u64
+    }
+    blk[EDID_CHECKSUM_OFFSET] = compute_block_checksum(blk[0u64..EDID_CHECKSUM_OFFSET])
+    me.buf.push_bytes(blk)
+    me.ext_count += 1u64
+    me.patch_base_extension_count()
+}
+
+priv fn EdidWriter.patch_base_extension_count(mut me: EdidWriter) {
+    let base: [u8] = me.buf.slice_mut(0u64, EDID_BLOCK_LEN)
+    base[EDID_EXTENSION_COUNT_OFFSET] = me.ext_count.to_u8()
+    base[EDID_CHECKSUM_OFFSET] = compute_block_checksum(base[0u64..EDID_CHECKSUM_OFFSET])
+}
+
+/// Current document byte length (`128 * (1 + ext_count)`).
+@inline(always)
+pub fn EdidWriter.len(me: EdidWriter) -> u64 {
+    me.buf.len()
+}
+
+/// Borrow the accumulated EDID document bytes.
+@inline(always)
+pub fn EdidWriter.view_of(me: EdidWriter) -> [u8] {
+    me.buf.view_of()
+}
+
+/// Consume the writer and return the owned `Vec<u8>`.
+pub fn EdidWriter.into_vec(move me: EdidWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move me.buf)
+}

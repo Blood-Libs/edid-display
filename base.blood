@@ -1,0 +1,1135 @@
+/// VESA E-EDID 1.3 / 1.4 128-byte Base Block zero-allocation parser and views
+/// (`EdidBlockView`, `EdidHeader`, `DisplayParams`, `Chromaticity`,
+/// `EstablishedTimings`, `StandardTiming`, `DetailedTimingDescriptor`, and full
+/// `MonitorDescriptor` taxonomy). Every type is `@derive(Copy)` with 0 heap
+/// allocations on all parse and accessor paths.
+namespace edid_display
+
+// ---------------------------------------------------------------------------
+// 1. EDID Base Block Header (Bytes 0..20)
+// ---------------------------------------------------------------------------
+
+/// Parsed VESA E-EDID 1.3/1.4 identification header (bytes `8..20`).
+@derive(Copy, Eq, Show)
+pub struct EdidHeader {
+    /// Raw 16-bit big-endian 15-bit PNP manufacturer identifier.
+    pub manufacturer_raw_be: u16,
+    /// Decoded 3-letter uppercase PNP vendor code (e.g. `['D','E','L']`, `['S','A','M']`).
+    pub manufacturer: [u8; 3],
+    /// Manufacturer-assigned 16-bit product code (little-endian).
+    pub product_code: u16,
+    /// 32-bit numeric serial number (`0` if unspecified).
+    pub serial_number: u32,
+    /// Manufacture week (`1..=54`), `0` if unspecified, or `0xFF` if `manufacture_year` is model year.
+    pub manufacture_week: u8,
+    /// Raw year offset from 1990 stored in byte 17.
+    pub manufacture_year_raw: u8,
+    /// Calendar year (`1990 + manufacture_year_raw`).
+    pub manufacture_year: u16,
+    /// `true` in EDID 1.4 when `manufacture_week == 0xFF` (year denotes model year).
+    pub is_model_year: bool,
+    /// EDID structure version (`1`).
+    pub edid_version: u8,
+    /// EDID structure revision (`3` for EDID 1.3, `4` for EDID 1.4).
+    pub edid_revision: u8,
+}
+
+/// Returns `true` iff this header reports EDID 1.4 or newer.
+@inline(always)
+pub fn EdidHeader.is_edid_1_4(me: EdidHeader) -> bool {
+    me.edid_version > 1u8 || (me.edid_version == 1u8 && me.edid_revision >= 4u8)
+}
+
+/// Returns `true` iff this header reports EDID 1.3 or newer.
+@inline(always)
+pub fn EdidHeader.is_edid_1_3_or_newer(me: EdidHeader) -> bool {
+    me.edid_version > 1u8 || (me.edid_version == 1u8 && me.edid_revision >= 3u8)
+}
+
+/// Parse an `EdidHeader` from a validated 128-byte EDID base block.
+@inline(always)
+priv fn parse_header_unchecked(raw: [u8]) -> EdidHeader {
+    let m_be: u16 = std.bytes.load_u16_be(raw, 8u64)
+    let week: u8 = raw[16u64]
+    let yr_raw: u8 = raw[17u64]
+    EdidHeader {
+        manufacturer_raw_be: m_be,
+        manufacturer: decode_pnp_id(m_be),
+        product_code: std.bytes.load_u16_le(raw, 10u64),
+        serial_number: std.bytes.load_u32_le(raw, 12u64),
+        manufacture_week: week,
+        manufacture_year_raw: yr_raw,
+        manufacture_year: 1990u16 + yr_raw.to_u16(),
+        is_model_year: week == 0xFFu8,
+        edid_version: raw[18u64],
+        edid_revision: raw[19u64],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Basic Display Parameters & Features (Bytes 20..25)
+// ---------------------------------------------------------------------------
+
+/// Digital color bit depth per primary color (EDID 1.4 byte 20 bits 6..4).
+@derive(Copy, Eq, Show)
+pub enum ColorBitDepth {
+    Undefined
+    Bits6
+    Bits8
+    Bits10
+    Bits12
+    Bits14
+    Bits16
+    Reserved(u8)
+}
+
+/// Digital video interface standard (EDID 1.4 byte 20 bits 3..0).
+@derive(Copy, Eq, Show)
+pub enum DigitalInterface {
+    Undefined
+    Dvi
+    HdmiA
+    HdmiB
+    Mddi
+    DisplayPort
+    Reserved(u8)
+}
+
+/// Analog video signal voltage levels (byte 20 bits 6..5).
+@derive(Copy, Eq, Show)
+pub enum AnalogSignalLevel {
+    /// +0.700 V / -0.300 V (1.000 Vp-p)
+    V0700_0300
+    /// +0.714 V / -0.286 V (1.000 Vp-p)
+    V0714_0286
+    /// +1.000 V / -0.400 V (1.400 Vp-p)
+    V1000_0400
+    /// +0.700 V / 0.000 V (0.700 Vp-p, EVC)
+    V0700_0000
+}
+
+/// Decoded digital video input parameters.
+@derive(Copy, Eq, Show)
+pub struct DigitalInputParams {
+    pub color_depth: ColorBitDepth,
+    pub interface: DigitalInterface,
+    /// EDID 1.3 bit 0: VESA DFP 1.x compatible.
+    pub dfp_1x_compatible: bool,
+}
+
+/// Decoded analog video input parameters (VESA E-EDID Table 3.11).
+@derive(Copy, Eq, Show)
+pub struct AnalogInputParams {
+    pub signal_level: AnalogSignalLevel,
+    pub blank_to_black_setup: bool,
+    pub separate_sync: bool,
+    pub composite_sync: bool,
+    pub sync_on_green: bool,
+    pub serrated_vsync: bool,
+}
+
+/// Video input definition (Digital vs Analog).
+@derive(Copy, Eq, Show)
+pub enum VideoInput {
+    Digital(DigitalInputParams)
+    Analog(AnalogInputParams)
+}
+
+/// Analog display color type (byte 24 bits 4..3 when analog).
+@derive(Copy, Eq, Show)
+pub enum AnalogDisplayType {
+    MonochromeOrGrayscale
+    RgbColor
+    NonRgbColor
+    Undefined
+}
+
+/// Digital color encoding formats (EDID 1.4 byte 24 bits 4..3 when digital).
+@derive(Copy, Eq, Show)
+pub enum DigitalColorEncoding {
+    Rgb444
+    Rgb444YCbCr444
+    Rgb444YCbCr422
+    Rgb444YCbCr444YCbCr422
+}
+
+/// Basic display parameters & features (bytes `20..25`).
+@derive(Copy, Eq, Show)
+pub struct DisplayParams {
+    /// Raw Video Input Definition byte (offset 20).
+    pub video_input_raw: u8,
+    /// Maximum horizontal image size in cm (or EDID 1.4 aspect ratio if `max_v_cm == 0`).
+    pub max_h_cm: u8,
+    /// Maximum vertical image size in cm (or EDID 1.4 aspect ratio if `max_h_cm == 0`).
+    pub max_v_cm: u8,
+    /// Raw display transfer characteristic byte (`0xFF` = undefined/DI-EXT; else `(raw + 100) / 100.0`).
+    pub gamma_raw: u8,
+    /// Raw Feature Support byte (offset 24).
+    pub features_raw: u8,
+}
+
+/// Returns `true` if video input is digital (`bit 7 == 1`).
+@inline(always)
+pub fn DisplayParams.is_digital(me: DisplayParams) -> bool {
+    (me.video_input_raw & 0x80u8) != 0u8
+}
+
+/// Decode `video_input_raw` into structured `VideoInput` (Digital or Analog).
+pub fn DisplayParams.video_input(me: DisplayParams) -> VideoInput {
+    let v: u8 = me.video_input_raw
+    if (v & 0x80u8) != 0u8 {
+        let depth_code: u8 = (v >> 4u8) & 0x07u8
+        let color_depth: ColorBitDepth = match depth_code {
+            0u8 => .Undefined,
+            1u8 => .Bits6,
+            2u8 => .Bits8,
+            3u8 => .Bits10,
+            4u8 => .Bits12,
+            5u8 => .Bits14,
+            6u8 => .Bits16,
+            _ => .Reserved(depth_code),
+        }
+        let iface_code: u8 = v & 0x0Fu8
+        let interface: DigitalInterface = match iface_code {
+            0u8 => .Undefined,
+            1u8 => .Dvi,
+            2u8 => .HdmiA,
+            3u8 => .HdmiB,
+            4u8 => .Mddi,
+            5u8 => .DisplayPort,
+            _ => .Reserved(iface_code),
+        }
+        .Digital(DigitalInputParams {
+            color_depth,
+            interface,
+            dfp_1x_compatible: (v & 0x01u8) != 0u8,
+        })
+    } else {
+        let sig: AnalogSignalLevel = match (v >> 5u8) & 0x03u8 {
+            0u8 => .V0700_0300,
+            1u8 => .V0714_0286,
+            2u8 => .V1000_0400,
+            _ => .V0700_0000,
+        }
+        .Analog(AnalogInputParams {
+            signal_level: sig,
+            blank_to_black_setup: (v & 0x10u8) != 0u8,
+            separate_sync: (v & 0x08u8) != 0u8,
+            composite_sync: (v & 0x04u8) != 0u8,
+            sync_on_green: (v & 0x02u8) != 0u8,
+            serrated_vsync: (v & 0x01u8) != 0u8,
+        })
+    }
+}
+
+/// Compute display gamma `(gamma_raw + 100) / 100.0`, or `.None` when `gamma_raw == 0xFF`.
+@inline(always)
+pub fn DisplayParams.gamma(me: DisplayParams) -> Option<f64> {
+    if me.gamma_raw == 0xFFu8 {
+        .None
+    } else {
+        .Some((me.gamma_raw.to_f64() + 100.0) / 100.0)
+    }
+}
+
+/// EDID 1.4 landscape aspect ratio when `max_h_cm != 0 && max_v_cm == 0`: `(max_h_cm + 99) / 100.0`.
+@inline(always)
+pub fn DisplayParams.landscape_aspect_ratio(me: DisplayParams) -> Option<f64> {
+    if me.max_h_cm != 0u8 && me.max_v_cm == 0u8 {
+        .Some((me.max_h_cm.to_f64() + 99.0) / 100.0)
+    } else {
+        .None
+    }
+}
+
+/// EDID 1.4 portrait aspect ratio when `max_h_cm == 0 && max_v_cm != 0`: `100.0 / (max_v_cm + 99)`.
+@inline(always)
+pub fn DisplayParams.portrait_aspect_ratio(me: DisplayParams) -> Option<f64> {
+    if me.max_h_cm == 0u8 && me.max_v_cm != 0u8 {
+        .Some(100.0 / (me.max_v_cm.to_f64() + 99.0))
+    } else {
+        .None
+    }
+}
+
+/// DPMS Standby supported (feature bit 7).
+@inline(always)
+pub fn DisplayParams.dpms_standby(me: DisplayParams) -> bool {
+    (me.features_raw & 0x80u8) != 0u8
+}
+
+/// DPMS Suspend supported (feature bit 6).
+@inline(always)
+pub fn DisplayParams.dpms_suspend(me: DisplayParams) -> bool {
+    (me.features_raw & 0x40u8) != 0u8
+}
+
+/// DPMS Active-Off / Very Low Power supported (feature bit 5).
+@inline(always)
+pub fn DisplayParams.dpms_active_off(me: DisplayParams) -> bool {
+    (me.features_raw & 0x20u8) != 0u8
+}
+
+/// Analog display color type (bits 4..3 of `features_raw`).
+@inline(always)
+pub fn DisplayParams.analog_display_type(me: DisplayParams) -> AnalogDisplayType {
+    match (me.features_raw >> 3u8) & 0x03u8 {
+        0u8 => .MonochromeOrGrayscale,
+        1u8 => .RgbColor,
+        2u8 => .NonRgbColor,
+        _ => .Undefined,
+    }
+}
+
+/// Digital color encoding support (EDID 1.4 bits 4..3 of `features_raw`).
+@inline(always)
+pub fn DisplayParams.digital_color_encoding(me: DisplayParams) -> DigitalColorEncoding {
+    match (me.features_raw >> 3u8) & 0x03u8 {
+        0u8 => .Rgb444,
+        1u8 => .Rgb444YCbCr444,
+        2u8 => .Rgb444YCbCr422,
+        _ => .Rgb444YCbCr444YCbCr422,
+    }
+}
+
+/// Standard sRGB default color space flag (feature bit 2).
+@inline(always)
+pub fn DisplayParams.srgb_default(me: DisplayParams) -> bool {
+    (me.features_raw & 0x04u8) != 0u8
+}
+
+/// Preferred Timing Mode in DTD 1 (EDID 1.3) / native pixel format & refresh rate (EDID 1.4) (bit 1).
+@inline(always)
+pub fn DisplayParams.preferred_timing_mode(me: DisplayParams) -> bool {
+    (me.features_raw & 0x02u8) != 0u8
+}
+
+/// Continuous Frequency (EDID 1.4) / Default GTF supported (EDID 1.3) (bit 0).
+@inline(always)
+pub fn DisplayParams.continuous_frequency(me: DisplayParams) -> bool {
+    (me.features_raw & 0x01u8) != 0u8
+}
+
+// ---------------------------------------------------------------------------
+// 3. CIE 1931 10-Bit Chromaticity Coordinates (Bytes 25..35)
+// ---------------------------------------------------------------------------
+
+/// 10-bit CIE 1931 chromaticity coordinates (`0..=1023`, exact value = `raw / 1024.0`).
+@derive(Copy, Eq, Show)
+pub struct Chromaticity {
+    pub red_x_raw: u16,
+    pub red_y_raw: u16,
+    pub green_x_raw: u16,
+    pub green_y_raw: u16,
+    pub blue_x_raw: u16,
+    pub blue_y_raw: u16,
+    pub white_x_raw: u16,
+    pub white_y_raw: u16,
+}
+
+@inline(always)
+pub fn Chromaticity.red_x(me: Chromaticity) -> f64 { me.red_x_raw.to_f64() / 1024.0 }
+@inline(always)
+pub fn Chromaticity.red_y(me: Chromaticity) -> f64 { me.red_y_raw.to_f64() / 1024.0 }
+@inline(always)
+pub fn Chromaticity.green_x(me: Chromaticity) -> f64 { me.green_x_raw.to_f64() / 1024.0 }
+@inline(always)
+pub fn Chromaticity.green_y(me: Chromaticity) -> f64 { me.green_y_raw.to_f64() / 1024.0 }
+@inline(always)
+pub fn Chromaticity.blue_x(me: Chromaticity) -> f64 { me.blue_x_raw.to_f64() / 1024.0 }
+@inline(always)
+pub fn Chromaticity.blue_y(me: Chromaticity) -> f64 { me.blue_y_raw.to_f64() / 1024.0 }
+@inline(always)
+pub fn Chromaticity.white_x(me: Chromaticity) -> f64 { me.white_x_raw.to_f64() / 1024.0 }
+@inline(always)
+pub fn Chromaticity.white_y(me: Chromaticity) -> f64 { me.white_y_raw.to_f64() / 1024.0 }
+
+/// Decode 10-byte CIE 1931 chromaticity coordinates at `raw[25..35]`.
+@inline(always)
+priv fn parse_chromaticity_unchecked(raw: [u8]) -> Chromaticity {
+    let rg_lo: u16 = raw[25u64].to_u16()
+    let bw_lo: u16 = raw[26u64].to_u16()
+    Chromaticity {
+        red_x_raw: (raw[27u64].to_u16() << 2u16) | ((rg_lo >> 6u16) & 0x03u16),
+        red_y_raw: (raw[28u64].to_u16() << 2u16) | ((rg_lo >> 4u16) & 0x03u16),
+        green_x_raw: (raw[29u64].to_u16() << 2u16) | ((rg_lo >> 2u16) & 0x03u16),
+        green_y_raw: (raw[30u64].to_u16() << 2u16) | (rg_lo & 0x03u16),
+        blue_x_raw: (raw[31u64].to_u16() << 2u16) | ((bw_lo >> 6u16) & 0x03u16),
+        blue_y_raw: (raw[32u64].to_u16() << 2u16) | ((bw_lo >> 4u16) & 0x03u16),
+        white_x_raw: (raw[33u64].to_u16() << 2u16) | ((bw_lo >> 2u16) & 0x03u16),
+        white_y_raw: (raw[34u64].to_u16() << 2u16) | (bw_lo & 0x03u16),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Established Timings (Bytes 35..38 — 24 Bits)
+// ---------------------------------------------------------------------------
+
+/// 3-byte VESA Established Timings I & II + Manufacturer's Timings (bytes `35..38`).
+@derive(Copy, Eq, Show)
+pub struct EstablishedTimings {
+    /// Established Timings I (`720x400@70`..`800x600@60`).
+    pub byte1: u8,
+    /// Established Timings II (`800x600@72`..`1280x1024@75`).
+    pub byte2: u8,
+    /// Bit 7 = `1152x870@75`, bits 6..0 = manufacturer-specific timings.
+    pub byte3: u8,
+}
+
+/// Packed 24-bit representation `(byte1 << 16) | (byte2 << 8) | byte3`.
+@inline(always)
+pub fn EstablishedTimings.raw_24bit(me: EstablishedTimings) -> u32 {
+    (me.byte1.to_u32() << 16u32) | (me.byte2.to_u32() << 8u32) | me.byte3.to_u32()
+}
+
+/// Number of standard VESA Established Timing modes advertised (0..=17).
+@inline(always)
+pub fn EstablishedTimings.standard_count(me: EstablishedTimings) -> u8 {
+    popcount_u8(me.byte1) + popcount_u8(me.byte2) + ((me.byte3 >> 7u8) & 1u8)
+}
+
+/// Manufacturer-reserved timing flags (bits 6..0 of byte 3).
+@inline(always)
+pub fn EstablishedTimings.manufacturer_flags(me: EstablishedTimings) -> u8 {
+    me.byte3 & 0x7Fu8
+}
+
+@inline(always)
+pub fn EstablishedTimings.t720x400_70(me: EstablishedTimings) -> bool { (me.byte1 & 0x80u8) != 0u8 }
+@inline(always)
+pub fn EstablishedTimings.t720x400_88(me: EstablishedTimings) -> bool { (me.byte1 & 0x40u8) != 0u8 }
+@inline(always)
+pub fn EstablishedTimings.t640x480_60(me: EstablishedTimings) -> bool { (me.byte1 & 0x20u8) != 0u8 }
+@inline(always)
+pub fn EstablishedTimings.t640x480_67(me: EstablishedTimings) -> bool { (me.byte1 & 0x10u8) != 0u8 }
+@inline(always)
+pub fn EstablishedTimings.t640x480_72(me: EstablishedTimings) -> bool { (me.byte1 & 0x08u8) != 0u8 }
+@inline(always)
+pub fn EstablishedTimings.t640x480_75(me: EstablishedTimings) -> bool { (me.byte1 & 0x04u8) != 0u8 }
+@inline(always)
+pub fn EstablishedTimings.t800x600_56(me: EstablishedTimings) -> bool { (me.byte1 & 0x02u8) != 0u8 }
+@inline(always)
+pub fn EstablishedTimings.t800x600_60(me: EstablishedTimings) -> bool { (me.byte1 & 0x01u8) != 0u8 }
+
+@inline(always)
+pub fn EstablishedTimings.t800x600_72(me: EstablishedTimings) -> bool { (me.byte2 & 0x80u8) != 0u8 }
+@inline(always)
+pub fn EstablishedTimings.t800x600_75(me: EstablishedTimings) -> bool { (me.byte2 & 0x40u8) != 0u8 }
+@inline(always)
+pub fn EstablishedTimings.t832x624_75(me: EstablishedTimings) -> bool { (me.byte2 & 0x20u8) != 0u8 }
+@inline(always)
+pub fn EstablishedTimings.t1024x768_87i(me: EstablishedTimings) -> bool { (me.byte2 & 0x10u8) != 0u8 }
+@inline(always)
+pub fn EstablishedTimings.t1024x768_60(me: EstablishedTimings) -> bool { (me.byte2 & 0x08u8) != 0u8 }
+@inline(always)
+pub fn EstablishedTimings.t1024x768_70(me: EstablishedTimings) -> bool { (me.byte2 & 0x04u8) != 0u8 }
+@inline(always)
+pub fn EstablishedTimings.t1024x768_75(me: EstablishedTimings) -> bool { (me.byte2 & 0x02u8) != 0u8 }
+@inline(always)
+pub fn EstablishedTimings.t1280x1024_75(me: EstablishedTimings) -> bool { (me.byte2 & 0x01u8) != 0u8 }
+
+@inline(always)
+pub fn EstablishedTimings.t1152x870_75(me: EstablishedTimings) -> bool { (me.byte3 & 0x80u8) != 0u8 }
+
+// ---------------------------------------------------------------------------
+// 5. Standard Timings (Bytes 38..54 — 8 Slots × 2 Bytes)
+// ---------------------------------------------------------------------------
+
+/// Standard Timing aspect ratio (code `00b` is `1:1` in EDID < 1.3 and `16:10` in EDID >= 1.3).
+@derive(Copy, Eq, Show)
+pub enum AspectRatio {
+    Ratio16x10
+    Ratio1x1
+    Ratio4x3
+    Ratio5x4
+    Ratio16x9
+}
+
+/// Decoded 2-byte VESA Standard Timing entry.
+@derive(Copy, Eq, Show)
+pub struct StandardTiming {
+    /// Horizontal active pixels: `(b0 + 31) * 8` (`248..=2288`).
+    pub h_active: u16,
+    /// Derived vertical active lines from `h_active` and `aspect`.
+    pub v_active: u16,
+    /// Aspect ratio.
+    pub aspect: AspectRatio,
+    /// Vertical refresh rate in Hz: `(b1 & 0x3F) + 60` (`60..=123`).
+    pub refresh_rate_hz: u8,
+}
+
+/// Decode a single 2-byte Standard Timing pair, returning `.None` for unused slots
+/// (`0x01 0x01` or `0x00 0x00`). Respects EDID `< 1.3` (`1:1`) vs `>= 1.3` (`16:10`).
+pub fn StandardTiming.parse_pair(
+    b0: u8,
+    b1: u8,
+    edid_version: u8,
+    edid_revision: u8,
+) -> Option<StandardTiming> {
+    if (b0 == 0x01u8 && b1 == 0x01u8) || (b0 == 0x00u8 && b1 == 0x00u8) {
+        return .None
+    }
+    let h: u16 = (b0.to_u16() + 31u16) * 8u16
+    let is_13_plus: bool = edid_version > 1u8 || (edid_version == 1u8 && edid_revision >= 3u8)
+    let code: u8 = (b1 >> 6u8) & 0x03u8
+    let aspect: AspectRatio = match code {
+        0u8 => if is_13_plus { .Ratio16x10 } else { .Ratio1x1 },
+        1u8 => .Ratio4x3,
+        2u8 => .Ratio5x4,
+        _ => .Ratio16x9,
+    }
+    let v: u16 = match aspect {
+        .Ratio16x10 => (h * 10u16) / 16u16,
+        .Ratio1x1 => h,
+        .Ratio4x3 => (h * 3u16) / 4u16,
+        .Ratio5x4 => (h * 4u16) / 5u16,
+        .Ratio16x9 => (h * 9u16) / 16u16,
+    }
+    let rate: u8 = (b1 & 0x3Fu8) + 60u8
+    .Some(StandardTiming {
+        h_active: h,
+        v_active: v,
+        aspect,
+        refresh_rate_hz: rate,
+    })
+}
+
+/// Encode a `StandardTiming` into its canonical 2-byte wire representation.
+pub fn StandardTiming.encode(me: StandardTiming) -> [u8; 2] fails { EdidError } {
+    if me.h_active < 248u16 || me.h_active > 2288u16 || (me.h_active % 8u16) != 0u16 {
+        fail .InvalidTimingParameter
+    }
+    if me.refresh_rate_hz < 60u8 || me.refresh_rate_hz > 123u8 {
+        fail .InvalidTimingParameter
+    }
+    let b0: u8 = ((me.h_active / 8u16) - 31u16).to_u8()
+    let aspect_bits: u8 = match me.aspect {
+        .Ratio16x10 => 0u8,
+        .Ratio1x1 => 0u8,
+        .Ratio4x3 => 1u8,
+        .Ratio5x4 => 2u8,
+        .Ratio16x9 => 3u8,
+    }
+    let b1: u8 = (aspect_bits << 6u8) | ((me.refresh_rate_hz - 60u8) & 0x3Fu8)
+    [b0, b1]
+}
+
+// ---------------------------------------------------------------------------
+// 6. Detailed Timing Descriptor (18 Bytes, pixel_clock != 0)
+// ---------------------------------------------------------------------------
+
+/// Stereo viewing mode decoded from DTD byte 17 bits `[6, 5, 0]`.
+@derive(Copy, Eq, Show)
+pub enum StereoMode {
+    None
+    FieldSequentialRight
+    FieldSequentialLeft
+    TwoWayInterleavedRightEven
+    TwoWayInterleavedLeftEven
+    FourWayInterleaved
+    SideBySideInterleaved
+}
+
+/// Sync signal scheme decoded from DTD byte 17 bits `[4:1]`.
+@derive(Copy, Eq, Show)
+pub enum SyncScheme {
+    AnalogComposite { pub serrated: bool, pub sync_on_rgb: bool }
+    BipolarAnalogComposite { pub serrated: bool, pub sync_on_rgb: bool }
+    DigitalComposite { pub serrated: bool, pub h_positive: bool }
+    DigitalSeparate { pub v_positive: bool, pub h_positive: bool }
+}
+
+/// 18-byte VESA Detailed Timing Descriptor (DTD).
+@derive(Copy, Eq, Show)
+pub struct DetailedTimingDescriptor {
+    /// Pixel clock in 10 kHz units (`u16` LE; `1..=65535` -> `10 kHz..=655.35 MHz`).
+    pub pixel_clock_10khz: u16,
+    /// Horizontal active pixels (12-bit: `0..=4095`).
+    pub h_active: u16,
+    /// Horizontal blanking pixels (12-bit: `0..=4095`).
+    pub h_blank: u16,
+    /// Vertical active lines (12-bit: `0..=4095`).
+    pub v_active: u16,
+    /// Vertical blanking lines (12-bit: `0..=4095`).
+    pub v_blank: u16,
+    /// Horizontal front porch / sync offset in pixels (10-bit: `0..=1023`).
+    pub h_front_porch: u16,
+    /// Horizontal sync pulse width in pixels (10-bit: `0..=1023`).
+    pub h_sync_width: u16,
+    /// Vertical front porch / sync offset in lines (6-bit: `0..=63`).
+    pub v_front_porch: u8,
+    /// Vertical sync pulse width in lines (6-bit: `0..=63`).
+    pub v_sync_width: u8,
+    /// Horizontal addressable image size in millimeters (12-bit: `0..=4095`).
+    pub h_size_mm: u16,
+    /// Vertical addressable image size in millimeters (12-bit: `0..=4095`).
+    pub v_size_mm: u16,
+    /// Horizontal border on one side in pixels.
+    pub h_border: u8,
+    /// Vertical border on one side in lines.
+    pub v_border: u8,
+    /// Raw signal interface flags byte (offset 17).
+    pub flags: u8,
+}
+
+/// Pixel clock in kHz (`pixel_clock_10khz * 10`).
+@inline(always)
+pub fn DetailedTimingDescriptor.pixel_clock_khz(me: DetailedTimingDescriptor) -> u32 {
+    me.pixel_clock_10khz.to_u32() * 10u32
+}
+
+/// Pixel clock in Hz (`pixel_clock_10khz * 10_000`).
+@inline(always)
+pub fn DetailedTimingDescriptor.pixel_clock_hz(me: DetailedTimingDescriptor) -> u64 {
+    me.pixel_clock_10khz.to_u64() * 10_000u64
+}
+
+/// Total horizontal pixels per scanline (`h_active + h_blank`).
+@inline(always)
+pub fn DetailedTimingDescriptor.h_total(me: DetailedTimingDescriptor) -> u32 {
+    me.h_active.to_u32() + me.h_blank.to_u32()
+}
+
+/// Total vertical lines per frame/field (`v_active + v_blank`).
+@inline(always)
+pub fn DetailedTimingDescriptor.v_total(me: DetailedTimingDescriptor) -> u32 {
+    me.v_active.to_u32() + me.v_blank.to_u32()
+}
+
+/// Horizontal back porch in pixels (saturating at `0` if blanking is underspecified).
+@inline(always)
+pub fn DetailedTimingDescriptor.h_back_porch(me: DetailedTimingDescriptor) -> u16 {
+    let used: u32 = me.h_front_porch.to_u32() + me.h_sync_width.to_u32()
+    if used >= me.h_blank.to_u32() {
+        0u16
+    } else {
+        (me.h_blank.to_u32() - used).to_u16()
+    }
+}
+
+/// Vertical back porch in lines (saturating at `0` if blanking is underspecified).
+@inline(always)
+pub fn DetailedTimingDescriptor.v_back_porch(me: DetailedTimingDescriptor) -> u16 {
+    let used: u32 = me.v_front_porch.to_u32() + me.v_sync_width.to_u32()
+    if used >= me.v_blank.to_u32() {
+        0u16
+    } else {
+        (me.v_blank.to_u32() - used).to_u16()
+    }
+}
+
+/// Returns `true` if interlaced scan (byte 17 bit 7).
+@inline(always)
+pub fn DetailedTimingDescriptor.interlaced(me: DetailedTimingDescriptor) -> bool {
+    (me.flags & 0x80u8) != 0u8
+}
+
+/// Decode stereo viewing mode from byte 17 bits `[6, 5, 0]`.
+pub fn DetailedTimingDescriptor.stereo(me: DetailedTimingDescriptor) -> StereoMode {
+    let hi: u8 = (me.flags >> 5u8) & 0x03u8
+    let lo: u8 = me.flags & 0x01u8
+    match hi {
+        0u8 => .None,
+        1u8 => if lo == 0u8 { .FieldSequentialRight } else { .TwoWayInterleavedRightEven },
+        2u8 => if lo == 0u8 { .FieldSequentialLeft } else { .TwoWayInterleavedLeftEven },
+        _ => if lo == 0u8 { .FourWayInterleaved } else { .SideBySideInterleaved },
+    }
+}
+
+/// Decode sync signal scheme from byte 17 bits `[4:1]`.
+pub fn DetailedTimingDescriptor.sync_scheme(me: DetailedTimingDescriptor) -> SyncScheme {
+    let kind: u8 = (me.flags >> 3u8) & 0x03u8
+    let b2: bool = (me.flags & 0x04u8) != 0u8
+    let b1: bool = (me.flags & 0x02u8) != 0u8
+    match kind {
+        0u8 => .AnalogComposite { serrated: b2, sync_on_rgb: b1 },
+        1u8 => .BipolarAnalogComposite { serrated: b2, sync_on_rgb: b1 },
+        2u8 => .DigitalComposite { serrated: b2, h_positive: b1 },
+        _ => .DigitalSeparate { v_positive: b2, h_positive: b1 },
+    }
+}
+
+/// Compute vertical refresh rate in millihertz (mHz), e.g. `60000` = `60.000 Hz`.
+/// Returns `0` if `h_total == 0` or `v_total == 0`.
+@inline(always)
+pub fn DetailedTimingDescriptor.refresh_rate_mhz(me: DetailedTimingDescriptor) -> u32 {
+    let ht: u64 = me.h_total().to_u64()
+    let vt: u64 = me.v_total().to_u64()
+    let denom: u64 = ht * vt
+    if denom == 0u64 {
+        return 0u32
+    }
+    let num: u64 = me.pixel_clock_10khz.to_u64() * 10_000_000u64
+    (num / denom).to_u32()
+}
+
+/// Parse an 18-byte slice known to have `le_u16(slot[0..2]) != 0` as a DTD.
+pub fn DetailedTimingDescriptor.parse(slot: [u8]) -> DetailedTimingDescriptor fails { EdidError } {
+    if slot.len() < EDID_DESCRIPTOR_LEN {
+        fail .Truncated { needed: EDID_DESCRIPTOR_LEN, available: slot.len() }
+    }
+    parse_dtd_unchecked(slot)
+}
+
+@inline(always)
+pub fn parse_dtd_unchecked(slot: [u8]) -> DetailedTimingDescriptor {
+    let pclk: u16 = std.bytes.load_u16_le(slot, 0u64)
+    let h_hi: u16 = slot[4u64].to_u16()
+    let v_hi: u16 = slot[7u64].to_u16()
+    let v_lo: u8 = slot[10u64]
+    let ps_hi: u16 = slot[11u64].to_u16()
+    let sz_hi: u16 = slot[14u64].to_u16()
+
+    DetailedTimingDescriptor {
+        pixel_clock_10khz: pclk,
+        h_active: slot[2u64].to_u16() | (((h_hi >> 4u16) & 0x0Fu16) << 8u16),
+        h_blank: slot[3u64].to_u16() | ((h_hi & 0x0Fu16) << 8u16),
+        v_active: slot[5u64].to_u16() | (((v_hi >> 4u16) & 0x0Fu16) << 8u16),
+        v_blank: slot[6u64].to_u16() | ((v_hi & 0x0Fu16) << 8u16),
+        h_front_porch: slot[8u64].to_u16() | (((ps_hi >> 6u16) & 0x03u16) << 8u16),
+        h_sync_width: slot[9u64].to_u16() | (((ps_hi >> 4u16) & 0x03u16) << 8u16),
+        v_front_porch: ((v_lo >> 4u8) & 0x0Fu8) | ((((ps_hi >> 2u16) & 0x03u16).to_u8()) << 4u8),
+        v_sync_width: (v_lo & 0x0Fu8) | (((ps_hi & 0x03u16).to_u8()) << 4u8),
+        h_size_mm: slot[12u64].to_u16() | (((sz_hi >> 4u16) & 0x0Fu16) << 8u16),
+        v_size_mm: slot[13u64].to_u16() | ((sz_hi & 0x0Fu16) << 8u16),
+        h_border: slot[15u64],
+        v_border: slot[16u64],
+        flags: slot[17u64],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Monitor / Display Descriptors (18 Bytes, pixel_clock == 0)
+// ---------------------------------------------------------------------------
+
+/// Display Range Limits Descriptor (`0xFD`), including EDID 1.4 byte-4 +255 rate offsets.
+@derive(Copy, Eq, Show)
+pub struct RangeLimitsDescriptor {
+    /// Minimum vertical rate in Hz (`1..=510`).
+    pub min_v_rate_hz: u16,
+    /// Maximum vertical rate in Hz (`1..=510`).
+    pub max_v_rate_hz: u16,
+    /// Minimum horizontal rate in kHz (`1..=510`).
+    pub min_h_rate_khz: u16,
+    /// Maximum horizontal rate in kHz (`1..=510`).
+    pub max_h_rate_khz: u16,
+    /// Maximum pixel clock in MHz (`byte9 * 10`; `0` if unspecified).
+    pub max_pixel_clock_mhz: u16,
+    /// Secondary timing support flag (`0x00` GTF, `0x01` range only, `0x02` secondary GTF, `0x04` CVT).
+    pub timing_support_flag: u8,
+    /// Raw EDID 1.4 offset flags byte (`slot[4]`).
+    pub offset_flags: u8,
+}
+
+/// Single white point entry inside a `WhitePointDescriptor` (`0xFB`).
+@derive(Copy, Eq, Show)
+pub struct WhitePointEntry {
+    pub index: u8,
+    pub x_raw: u16,
+    pub y_raw: u16,
+    pub gamma_raw: u8,
+}
+
+@inline(always)
+pub fn WhitePointEntry.x(me: WhitePointEntry) -> f64 { me.x_raw.to_f64() / 1024.0 }
+@inline(always)
+pub fn WhitePointEntry.y(me: WhitePointEntry) -> f64 { me.y_raw.to_f64() / 1024.0 }
+@inline(always)
+pub fn WhitePointEntry.gamma(me: WhitePointEntry) -> f64 { (me.gamma_raw.to_f64() + 100.0) / 100.0 }
+
+/// Additional White Point Descriptor (`0xFB`).
+@derive(Copy, Eq, Show)
+pub struct WhitePointDescriptor {
+    pub first: WhitePointEntry,
+    pub second: WhitePointEntry,
+}
+
+/// Color Management Data Descriptor (`0xF9`, 16-bit LE polynomial coefficients).
+@derive(Copy, Eq, Show)
+pub struct ColorManagementDescriptor {
+    pub version: u8,
+    pub red_a3: u16,
+    pub red_a2: u16,
+    pub green_a3: u16,
+    pub green_a2: u16,
+    pub blue_a3: u16,
+    pub blue_a2: u16,
+}
+
+/// Single 3-byte CVT timing code entry (`0xF8`).
+@derive(Copy, Eq, Show)
+pub struct CvtTimingEntry {
+    /// Addressable vertical lines (`((raw_12bit + 1) * 2)`).
+    pub active_lines: u16,
+    /// Aspect ratio code (`0` = 4:3, `1` = 16:9, `2` = 16:10, `3` = 15:9).
+    pub aspect_code: u8,
+    /// Preferred vertical rate code (`0` = 50Hz, `1` = 60Hz, `2` = 75Hz, `3` = 85Hz).
+    pub preferred_rate_code: u8,
+    /// Supported vertical rates bitmask (bits 4..0: 50, 60, 75, 85, 60RB).
+    pub supported_rates_mask: u8,
+}
+
+/// CVT 3-Byte Timing Codes Descriptor (`0xF8`, 4 entries).
+@derive(Copy, Eq, Show)
+pub struct CvtTimingsDescriptor {
+    pub version: u8,
+    pub entries: [CvtTimingEntry; 4],
+}
+
+/// Full VESA E-EDID 1.3/1.4 Monitor / Display Descriptor taxonomy.
+@derive(Copy)
+pub enum MonitorDescriptor {
+    /// Display Product Name (`0xFC`).
+    ProductName(MonitorTextView)
+    /// Display Product Serial Number (`0xFF`).
+    SerialNumber(MonitorTextView)
+    /// Alphanumeric Data String (`0xFE`).
+    UnspecifiedText(MonitorTextView)
+    /// Display Range Limits (`0xFD`).
+    RangeLimits(RangeLimitsDescriptor)
+    /// Additional White Point Data (`0xFB`).
+    WhitePoint(WhitePointDescriptor)
+    /// Additional Standard Timings (`0xFA`, raw 12-byte slice of 6 pairs).
+    StandardTimings([u8])
+    /// Color Management Data (`0xF9`).
+    ColorManagement(ColorManagementDescriptor)
+    /// CVT 3-Byte Timing Codes (`0xF8`).
+    CvtTimings(CvtTimingsDescriptor)
+    /// Established Timings III (`0xF7`, 6-byte bitmask slice at payload `1..7`).
+    EstablishedTimingsIII([u8])
+    /// Dummy Descriptor (`0x10`).
+    Dummy
+    /// Manufacturer-Specified Data (`0x00..=0x0F`, 13-byte payload).
+    ManufacturerDefined { pub tag: u8, pub payload: [u8] }
+    /// Unrecognized Monitor Descriptor tag (13-byte payload).
+    Unknown { pub tag: u8, pub payload: [u8] }
+}
+
+/// Union of Detailed Timing Descriptor and Monitor Descriptor (18-byte slot).
+@derive(Copy)
+pub enum Descriptor {
+    DetailedTiming(DetailedTimingDescriptor)
+    Monitor(MonitorDescriptor)
+}
+
+priv fn parse_cvt_entry(b0: u8, b1: u8, b2: u8) -> CvtTimingEntry {
+    let lines_12: u16 = b0.to_u16() | (((b1.to_u16() >> 4u16) & 0x0Fu16) << 8u16)
+    let active_lines: u16 = if lines_12 == 0u16 && b1 == 0u8 && b2 == 0u8 {
+        0u16
+    } else {
+        (lines_12 + 1u16) * 2u16
+    }
+    CvtTimingEntry {
+        active_lines,
+        aspect_code: (b1 >> 2u8) & 0x03u8,
+        preferred_rate_code: (b2 >> 5u8) & 0x03u8,
+        supported_rates_mask: b2 & 0x1Fu8,
+    }
+}
+
+priv fn parse_monitor_descriptor_unchecked(slot: [u8]) -> MonitorDescriptor {
+    let tag: u8 = slot[3u64]
+    let flags_byte: u8 = slot[4u64]
+    let payload: [u8] = slot[5u64..18u64]
+    match tag {
+        0xFCu8 => .ProductName(MonitorTextView { raw: payload }),
+        0xFFu8 => .SerialNumber(MonitorTextView { raw: payload }),
+        0xFEu8 => .UnspecifiedText(MonitorTextView { raw: payload }),
+        0xFDu8 => {
+            let v_off: u8 = flags_byte & 0x03u8
+            let h_off: u8 = (flags_byte >> 2u8) & 0x03u8
+            let min_v_add: u16 = if v_off == 3u8 { 255u16 } else { 0u16 }
+            let max_v_add: u16 = if v_off >= 2u8 { 255u16 } else { 0u16 }
+            let min_h_add: u16 = if h_off == 3u8 { 255u16 } else { 0u16 }
+            let max_h_add: u16 = if h_off >= 2u8 { 255u16 } else { 0u16 }
+            .RangeLimits(RangeLimitsDescriptor {
+                min_v_rate_hz: payload[0u64].to_u16() + min_v_add,
+                max_v_rate_hz: payload[1u64].to_u16() + max_v_add,
+                min_h_rate_khz: payload[2u64].to_u16() + min_h_add,
+                max_h_rate_khz: payload[3u64].to_u16() + max_h_add,
+                max_pixel_clock_mhz: payload[4u64].to_u16() * 10u16,
+                timing_support_flag: payload[5u64],
+                offset_flags: flags_byte,
+            })
+        }
+        0xFBu8 => {
+            let w0_lo: u16 = payload[1u64].to_u16()
+            let w1_lo: u16 = payload[6u64].to_u16()
+            .WhitePoint(WhitePointDescriptor {
+                first: WhitePointEntry {
+                    index: payload[0u64],
+                    x_raw: (payload[2u64].to_u16() << 2u16) | ((w0_lo >> 2u16) & 0x03u16),
+                    y_raw: (payload[3u64].to_u16() << 2u16) | (w0_lo & 0x03u16),
+                    gamma_raw: payload[4u64],
+                },
+                second: WhitePointEntry {
+                    index: payload[5u64],
+                    x_raw: (payload[7u64].to_u16() << 2u16) | ((w1_lo >> 2u16) & 0x03u16),
+                    y_raw: (payload[8u64].to_u16() << 2u16) | (w1_lo & 0x03u16),
+                    gamma_raw: payload[9u64],
+                },
+            })
+        }
+        0xFAu8 => .StandardTimings(payload[0u64..12u64]),
+        0xF9u8 => .ColorManagement(ColorManagementDescriptor {
+            version: payload[0u64],
+            red_a3: std.bytes.load_u16_le(payload, 1u64),
+            red_a2: std.bytes.load_u16_le(payload, 3u64),
+            green_a3: std.bytes.load_u16_le(payload, 5u64),
+            green_a2: std.bytes.load_u16_le(payload, 7u64),
+            blue_a3: std.bytes.load_u16_le(payload, 9u64),
+            blue_a2: std.bytes.load_u16_le(payload, 11u64),
+        }),
+        0xF8u8 => .CvtTimings(CvtTimingsDescriptor {
+            version: payload[0u64],
+            entries: [
+                parse_cvt_entry(payload[1u64], payload[2u64], payload[3u64]),
+                parse_cvt_entry(payload[4u64], payload[5u64], payload[6u64]),
+                parse_cvt_entry(payload[7u64], payload[8u64], payload[9u64]),
+                parse_cvt_entry(payload[10u64], payload[11u64], payload[12u64]),
+            ],
+        }),
+        0xF7u8 => .EstablishedTimingsIII(payload[1u64..7u64]),
+        0x10u8 => .Dummy,
+        _ => if tag <= 0x0Fu8 {
+            .ManufacturerDefined { tag, payload }
+        } else {
+            .Unknown { tag, payload }
+        },
+    }
+}
+
+/// Parse an 18-byte descriptor slot into either `DetailedTiming` or `Monitor`.
+pub fn parse_descriptor_slot(slot: [u8]) -> Descriptor fails { EdidError } {
+    if slot.len() < EDID_DESCRIPTOR_LEN {
+        fail .Truncated { needed: EDID_DESCRIPTOR_LEN, available: slot.len() }
+    }
+    if slot[0u64] == 0u8 && slot[1u64] == 0u8 {
+        .Monitor(parse_monitor_descriptor_unchecked(slot))
+    } else {
+        .DetailedTiming(parse_dtd_unchecked(slot))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. EdidBlockView & Zero-Alloc Iterators
+// ---------------------------------------------------------------------------
+
+/// Zero-copy, `@derive(Copy)` validated view over a 128-byte VESA E-EDID 1.3/1.4 Base Block.
+@derive(Copy)
+pub struct EdidBlockView {
+    pub raw: [u8],
+}
+
+/// Parse and validate a 128-byte EDID base block: verifies length >= 128,
+/// fixed 8-byte header `00 FF FF FF FF FF FF 00`, and mod-256 checksum == 0.
+/// Zero heap allocations.
+pub fn EdidBlockView.parse(data: [u8]) -> EdidBlockView fails { EdidError } {
+    if data.len() < EDID_BLOCK_LEN {
+        fail .Truncated { needed: EDID_BLOCK_LEN, available: data.len() }
+    }
+    if !has_edid_header(data) {
+        fail .InvalidHeader
+    }
+    let block: [u8] = data[0u64..EDID_BLOCK_LEN]
+    let sum: u8 = checksum_sum_u8(block)
+    if sum != 0u8 {
+        fail .InvalidChecksum { block_index: 0u8, sum }
+    }
+    EdidBlockView { raw: block }
+}
+
+/// Parse a 128-byte EDID base block verifying header & length without checking the checksum.
+pub fn EdidBlockView.parse_unchecked_checksum(data: [u8]) -> EdidBlockView fails { EdidError } {
+    if data.len() < EDID_BLOCK_LEN {
+        fail .Truncated { needed: EDID_BLOCK_LEN, available: data.len() }
+    }
+    if !has_edid_header(data) {
+        fail .InvalidHeader
+    }
+    EdidBlockView { raw: data[0u64..EDID_BLOCK_LEN] }
+}
+
+/// Return the underlying 128-byte base block slice.
+@inline(always)
+pub fn EdidBlockView.raw_bytes(me: EdidBlockView) -> [u8] {
+    me.raw
+}
+
+/// Decode the EDID identification header (`bytes 8..20`).
+@inline(always)
+pub fn EdidBlockView.header(me: EdidBlockView) -> EdidHeader {
+    parse_header_unchecked(me.raw)
+}
+
+/// Decode basic display parameters and features (`bytes 20..25`).
+@inline(always)
+pub fn EdidBlockView.display_params(me: EdidBlockView) -> DisplayParams {
+    DisplayParams {
+        video_input_raw: me.raw[20u64],
+        max_h_cm: me.raw[21u64],
+        max_v_cm: me.raw[22u64],
+        gamma_raw: me.raw[23u64],
+        features_raw: me.raw[24u64],
+    }
+}
+
+/// Decode 10-bit CIE 1931 chromaticity coordinates (`bytes 25..35`).
+@inline(always)
+pub fn EdidBlockView.chromaticity(me: EdidBlockView) -> Chromaticity {
+    parse_chromaticity_unchecked(me.raw)
+}
+
+/// Decode the 3-byte Established Timings bitmask (`bytes 35..38`).
+@inline(always)
+pub fn EdidBlockView.established_timings(me: EdidBlockView) -> EstablishedTimings {
+    EstablishedTimings {
+        byte1: me.raw[35u64],
+        byte2: me.raw[36u64],
+        byte3: me.raw[37u64],
+    }
+}
+
+/// Decode Standard Timing slot `index` (`0..8`), returning `.None` if unused or out of range.
+@inline(always)
+pub fn EdidBlockView.standard_timing(me: EdidBlockView, index: u64) -> Option<StandardTiming> {
+    if index >= EDID_STD_TIMING_COUNT {
+        return .None
+    }
+    let off: u64 = EDID_STD_TIMING_OFFSET + index * 2u64
+    StandardTiming.parse_pair(me.raw[off], me.raw[off + 1u64], me.raw[18u64], me.raw[19u64])
+}
+
+/// Decode descriptor slot `index` (`0..4`), returning `.None` if `index >= 4`.
+@inline(always)
+pub fn EdidBlockView.descriptor(me: EdidBlockView, index: u64) -> Option<Descriptor> {
+    if index >= EDID_DESCRIPTOR_COUNT {
+        return .None
+    }
+    let off: u64 = EDID_DESCRIPTOR_OFFSET + index * EDID_DESCRIPTOR_LEN
+    let slot: [u8] = me.raw[off..off + EDID_DESCRIPTOR_LEN]
+    if slot[0u64] == 0u8 && slot[1u64] == 0u8 {
+        .Some(.Monitor(parse_monitor_descriptor_unchecked(slot)))
+    } else {
+        .Some(.DetailedTiming(parse_dtd_unchecked(slot)))
+    }
+}
+
+/// Convenience accessor for the preferred timing mode (descriptor slot 0 when it is a DTD).
+@inline(always)
+pub fn EdidBlockView.preferred_timing(me: EdidBlockView) -> Option<DetailedTimingDescriptor> {
+    match me.descriptor(0u64) {
+        .Some(.DetailedTiming(dtd)) => .Some(dtd),
+        _ => .None,
+    }
+}
+
+/// Number of 128-byte extension blocks declared after this base block (byte 126).
+@inline(always)
+pub fn EdidBlockView.extension_count(me: EdidBlockView) -> u8 {
+    me.raw[EDID_EXTENSION_COUNT_OFFSET]
+}
+
+/// Raw mod-256 checksum byte stored at offset 127.
+@inline(always)
+pub fn EdidBlockView.checksum_byte(me: EdidBlockView) -> u8 {
+    me.raw[EDID_CHECKSUM_OFFSET]
+}
+
+/// Zero-alloc iterator over non-empty Standard Timings in an `EdidBlockView`.
+@derive(Copy)
+pub struct StandardTimingIter {
+    priv block: EdidBlockView,
+    priv index: u64,
+}
+
+/// Return a zero-alloc iterator over populated Standard Timing slots (`0..8`).
+@inline(always)
+pub fn EdidBlockView.standard_timings(me: EdidBlockView) -> StandardTimingIter {
+    StandardTimingIter { block: me, index: 0u64 }
+}
+
+/// Advance to the next populated `StandardTiming`.
+pub fn StandardTimingIter.next(mut me: StandardTimingIter) -> Option<StandardTiming> {
+    while me.index < EDID_STD_TIMING_COUNT {
+        let cur: u64 = me.index
+        me.index += 1u64
+        if me.block.standard_timing(cur) is .Some(st) {
+            return .Some(st)
+        }
+    }
+    .None
+}
+
+/// Zero-alloc iterator over the 4 18-byte descriptors in an `EdidBlockView`.
+@derive(Copy)
+pub struct DescriptorIter {
+    priv block: EdidBlockView,
+    priv index: u64,
+}
+
+/// Return a zero-alloc iterator over all 4 descriptor slots (`0..4`).
+@inline(always)
+pub fn EdidBlockView.descriptors(me: EdidBlockView) -> DescriptorIter {
+    DescriptorIter { block: me, index: 0u64 }
+}
+
+/// Advance to the next `Descriptor`.
+pub fn DescriptorIter.next(mut me: DescriptorIter) -> Option<Descriptor> {
+    if me.index >= EDID_DESCRIPTOR_COUNT {
+        return .None
+    }
+    let cur: u64 = me.index
+    me.index += 1u64
+    me.block.descriptor(cur)
+}
+
+/// Convenience helper: return the first `ProductName` (`0xFC`) descriptor if present.
+pub fn EdidBlockView.product_name(me: EdidBlockView) -> Option<MonitorTextView> {
+    let i: u64 = 0u64
+    while i < EDID_DESCRIPTOR_COUNT {
+        if me.descriptor(i) is .Some(.Monitor(.ProductName(tv))) {
+            return .Some(tv)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Convenience helper: return the first `SerialNumber` (`0xFF`) descriptor if present.
+pub fn EdidBlockView.serial_string(me: EdidBlockView) -> Option<MonitorTextView> {
+    let i: u64 = 0u64
+    while i < EDID_DESCRIPTOR_COUNT {
+        if me.descriptor(i) is .Some(.Monitor(.SerialNumber(tv))) {
+            return .Some(tv)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Convenience helper: return the first `RangeLimits` (`0xFD`) descriptor if present.
+pub fn EdidBlockView.range_limits(me: EdidBlockView) -> Option<RangeLimitsDescriptor> {
+    let it: DescriptorIter = me.descriptors()
+    loop {
+        let .Some(d) = it.next() else { break }
+        if d is .Monitor(.RangeLimits(rl)) {
+            return .Some(rl)
+        }
+    }
+    .None
+}
+
+/// Decode one of the 6 extra Standard Timing slots (`0..6`) inside a `0xFA`
+/// `MonitorDescriptor.StandardTimings(raw12)` payload.
+pub fn decode_extra_standard_timing(
+    raw12: [u8],
+    index: u64,
+    edid_version: u8,
+    edid_revision: u8,
+) -> Option<StandardTiming> {
+    if index >= 6u64 || index * 2u64 + 2u64 > raw12.len() {
+        return .None
+    }
+    StandardTiming.parse_pair(raw12[index * 2u64], raw12[index * 2u64 + 1u64], edid_version, edid_revision)
+}

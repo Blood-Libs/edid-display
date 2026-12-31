@@ -1,0 +1,940 @@
+/// Comprehensive VESA E-EDID 1.3 / 1.4 Base Block unit tests, covering all 4
+/// real hardware dumps from upstream `emersion/rust-edid/testdata/`, PNP 15-bit
+/// encoding/decoding, digital & analog display parameters, 10-bit CIE 1931
+/// chromaticity, 24-bit established timings, EDID 1.2 vs 1.3/1.4 standard
+/// timings, 4K/1440p/1080p/UWQHD DTDs, all Monitor Descriptors, and error paths.
+namespace edid_display
+
+// ---------------------------------------------------------------------------
+// Upstream Real Hardware EDID Dumps (`emersion/rust-edid/testdata/`)
+// ---------------------------------------------------------------------------
+
+/// `card0-VGA-1`: Samsung SyncMaster (SAM, 1680x1050, EDID 1.3, Analog VGA, 128B).
+const CARD0_VGA_1: [u8; 128] = [
+    0x00u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x00u8, 0x4cu8, 0x2du8, 0x54u8, 0x02u8, 0x32u8, 0x32u8, 0x50u8, 0x44u8,
+    0x1bu8, 0x11u8, 0x01u8, 0x03u8, 0x0eu8, 0x2fu8, 0x1eu8, 0x78u8, 0x2au8, 0xd5u8, 0x15u8, 0xa4u8, 0x55u8, 0x49u8, 0x9au8, 0x27u8,
+    0x14u8, 0x50u8, 0x54u8, 0xbfu8, 0xefu8, 0x80u8, 0xb3u8, 0x00u8, 0x81u8, 0x80u8, 0x81u8, 0x40u8, 0x71u8, 0x4fu8, 0x01u8, 0x01u8,
+    0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x21u8, 0x39u8, 0x90u8, 0x30u8, 0x62u8, 0x1au8, 0x27u8, 0x40u8, 0x68u8, 0xb0u8,
+    0x36u8, 0x00u8, 0xdau8, 0x28u8, 0x11u8, 0x00u8, 0x00u8, 0x1cu8, 0x00u8, 0x00u8, 0x00u8, 0xfdu8, 0x00u8, 0x38u8, 0x4bu8, 0x1eu8,
+    0x51u8, 0x11u8, 0x00u8, 0x0au8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x00u8, 0x00u8, 0x00u8, 0xfcu8, 0x00u8, 0x53u8,
+    0x79u8, 0x6eu8, 0x63u8, 0x4du8, 0x61u8, 0x73u8, 0x74u8, 0x65u8, 0x72u8, 0x0au8, 0x20u8, 0x20u8, 0x00u8, 0x00u8, 0x00u8, 0xffu8,
+    0x00u8, 0x48u8, 0x53u8, 0x33u8, 0x50u8, 0x37u8, 0x30u8, 0x31u8, 0x31u8, 0x30u8, 0x35u8, 0x0au8, 0x20u8, 0x20u8, 0x00u8, 0xdau8,
+]
+
+/// `card0-eDP-1`: Sharp LQ133M1 (SHP, 1920x1080 eDP, EDID 1.4, CP437 0x80 -> 'Ç', 128B).
+const CARD0_EDP_1: [u8; 128] = [
+    0x00u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x00u8, 0x4du8, 0x10u8, 0x49u8, 0x14u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x20u8, 0x19u8, 0x01u8, 0x04u8, 0xa5u8, 0x1du8, 0x11u8, 0x78u8, 0x0eu8, 0xdeu8, 0x50u8, 0xa3u8, 0x54u8, 0x4cu8, 0x99u8, 0x26u8,
+    0x0fu8, 0x50u8, 0x54u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8,
+    0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x1au8, 0x36u8, 0x80u8, 0xa0u8, 0x70u8, 0x38u8, 0x1fu8, 0x40u8, 0x30u8, 0x20u8,
+    0x35u8, 0x00u8, 0x26u8, 0xa5u8, 0x10u8, 0x00u8, 0x00u8, 0x18u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xfeu8, 0x00u8, 0x44u8,
+    0x4au8, 0x43u8, 0x50u8, 0x36u8, 0x80u8, 0x4cu8, 0x51u8, 0x31u8, 0x33u8, 0x33u8, 0x4du8, 0x31u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x02u8, 0x41u8, 0x03u8, 0x28u8, 0x00u8, 0x12u8, 0x00u8, 0x00u8, 0x0bu8, 0x01u8, 0x0au8, 0x20u8, 0x20u8, 0x00u8, 0x66u8,
+]
+
+/// `card0-LVDS-1`: Chi Mei (CMN, 1600x900 LVDS, EDID 1.4, dual DTDs 60Hz/40Hz, 128B).
+const CARD0_LVDS_1: [u8; 128] = [
+    0x00u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x00u8, 0x0du8, 0xaeu8, 0x84u8, 0x14u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x26u8, 0x16u8, 0x01u8, 0x04u8, 0x90u8, 0x1fu8, 0x11u8, 0x78u8, 0x02u8, 0xb5u8, 0x35u8, 0x94u8, 0x55u8, 0x53u8, 0x93u8, 0x29u8,
+    0x23u8, 0x50u8, 0x54u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8,
+    0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0xfcu8, 0x2bu8, 0x40u8, 0x6eu8, 0x61u8, 0x84u8, 0x36u8, 0x30u8, 0x30u8, 0x20u8,
+    0x35u8, 0x00u8, 0x36u8, 0xaeu8, 0x10u8, 0x00u8, 0x00u8, 0x1au8, 0x52u8, 0x1du8, 0x40u8, 0x6eu8, 0x61u8, 0x84u8, 0x36u8, 0x30u8,
+    0x30u8, 0x20u8, 0x35u8, 0x00u8, 0x36u8, 0xaeu8, 0x10u8, 0x00u8, 0x00u8, 0x1au8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8,
+    0x00u8, 0x0cu8, 0x3du8, 0xffu8, 0x0cu8, 0x3cu8, 0x7du8, 0x15u8, 0x11u8, 0x23u8, 0x7du8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xfcu8,
+]
+
+/// `card0-DP-3`: Acer G236HL (ACR, 1920x1080, EDID 1.3 + CTA-861 rev 3 Extension Block, 256B).
+pub const CARD0_DP_3: [u8; 256] = [
+    0x00u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x00u8, 0x04u8, 0x72u8, 0xebu8, 0x02u8, 0x2bu8, 0x2bu8, 0x30u8, 0x34u8,
+    0x2bu8, 0x17u8, 0x01u8, 0x03u8, 0x80u8, 0x33u8, 0x1du8, 0x78u8, 0xeau8, 0x2bu8, 0x05u8, 0xa3u8, 0x57u8, 0x52u8, 0xa1u8, 0x28u8,
+    0x0eu8, 0x50u8, 0x54u8, 0xb3u8, 0x0cu8, 0x10u8, 0x71u8, 0x4fu8, 0x81u8, 0x80u8, 0x81u8, 0x00u8, 0x95u8, 0x00u8, 0xd1u8, 0xc0u8,
+    0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x02u8, 0x3au8, 0x80u8, 0x18u8, 0x71u8, 0x38u8, 0x2du8, 0x40u8, 0x58u8, 0x2cu8,
+    0x45u8, 0x00u8, 0xfdu8, 0x1eu8, 0x11u8, 0x00u8, 0x00u8, 0x1eu8, 0x00u8, 0x00u8, 0x00u8, 0xfdu8, 0x00u8, 0x37u8, 0x4bu8, 0x1eu8,
+    0x50u8, 0x12u8, 0x00u8, 0x0au8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x00u8, 0x00u8, 0x00u8, 0xfcu8, 0x00u8, 0x47u8,
+    0x32u8, 0x33u8, 0x36u8, 0x48u8, 0x4cu8, 0x0au8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x00u8, 0x00u8, 0x00u8, 0xffu8,
+    0x00u8, 0x4cu8, 0x56u8, 0x4eu8, 0x45u8, 0x45u8, 0x30u8, 0x30u8, 0x35u8, 0x32u8, 0x34u8, 0x38u8, 0x32u8, 0x0au8, 0x01u8, 0x52u8,
+    0x02u8, 0x03u8, 0x14u8, 0xf2u8, 0x49u8, 0x01u8, 0x02u8, 0x04u8, 0x11u8, 0x13u8, 0x05u8, 0x14u8, 0x9fu8, 0x90u8, 0x65u8, 0x03u8,
+    0x0cu8, 0x00u8, 0x10u8, 0x00u8, 0x02u8, 0x3au8, 0x80u8, 0x18u8, 0x71u8, 0x38u8, 0x2du8, 0x40u8, 0x58u8, 0x2cu8, 0x45u8, 0x00u8,
+    0xfdu8, 0x1eu8, 0x11u8, 0x00u8, 0x00u8, 0x1eu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xb8u8,
+]
+
+// ---------------------------------------------------------------------------
+// 1. Upstream Real Hardware Vector Tests
+// ---------------------------------------------------------------------------
+
+test "upstream_card0_vga_1_samsung_syncmaster" {
+    let blk: EdidBlockView = EdidBlockView.parse(CARD0_VGA_1)?
+    let h: EdidHeader = blk.header()
+    assert h.manufacturer == [0x53u8, 0x41u8, 0x4Du8] // "SAM"
+    assert h.product_code == 596u16
+    assert h.serial_number == 1146106418u32
+    assert h.manufacture_week == 27u8
+    assert h.manufacture_year == 2007u16
+    assert !h.is_model_year
+    assert h.edid_version == 1u8 && h.edid_revision == 3u8
+    assert !h.is_edid_1_4()
+
+    let d: DisplayParams = blk.display_params()
+    assert !d.is_digital()
+    assert d.video_input_raw == 14u8
+    assert d.max_h_cm == 47u8 && d.max_v_cm == 30u8
+    assert d.gamma_raw == 120u8
+    assert d.gamma() is .Some(g) && g > 2.19 && g < 2.21
+    assert d.features_raw == 42u8
+    assert d.dpms_active_off() && d.preferred_timing_mode()
+    assert d.analog_display_type() == .RgbColor
+    match d.video_input() {
+        .Analog(a) => {
+            assert a.signal_level == .V0700_0300
+            assert a.separate_sync && a.composite_sync && a.sync_on_green && !a.serrated_vsync
+        }
+        .Digital(_) => assert false,
+    }
+
+    let est: EstablishedTimings = blk.established_timings()
+    assert est.t640x480_60() && est.t800x600_60() && est.t1024x768_60() && est.t1280x1024_75() && est.t1152x870_75()
+
+    // 4 populated standard timings: 1680x1050@60, 1280x1024@60, 1280x960@60, 1152x864@75
+    let s0: StandardTiming = blk.standard_timing(0u64) ?? fail EdidError.InvalidTimingParameter
+    assert s0.h_active == 1680u16 && s0.v_active == 1050u16 && s0.aspect == .Ratio16x10 && s0.refresh_rate_hz == 60u8
+    let s1: StandardTiming = blk.standard_timing(1u64) ?? fail EdidError.InvalidTimingParameter
+    assert s1.h_active == 1280u16 && s1.v_active == 1024u16 && s1.aspect == .Ratio5x4 && s1.refresh_rate_hz == 60u8
+    assert blk.standard_timing(4u64).is_none()
+
+    // Slot 0: DTD 1680x1050 @ ~59.954 Hz
+    let dtd: DetailedTimingDescriptor = blk.preferred_timing() ?? fail EdidError.InvalidTimingParameter
+    assert dtd.pixel_clock_khz() == 146250u32
+    assert dtd.h_active == 1680u16 && dtd.h_blank == 560u16
+    assert dtd.v_active == 1050u16 && dtd.v_blank == 39u16
+    assert dtd.h_front_porch == 104u16 && dtd.h_sync_width == 176u16
+    assert dtd.v_front_porch == 3u8 && dtd.v_sync_width == 6u8
+    assert dtd.h_size_mm == 474u16 && dtd.v_size_mm == 296u16
+    assert dtd.flags == 28u8
+    assert dtd.refresh_rate_mhz() == 59954u32
+
+    // Slot 1: RangeLimits (56..75 Hz V, 30..81 kHz H, 170 MHz)
+    let rl: RangeLimitsDescriptor = blk.range_limits() ?? fail EdidError.InvalidTimingParameter
+    assert rl.min_v_rate_hz == 56u16 && rl.max_v_rate_hz == 75u16
+    assert rl.min_h_rate_khz == 30u16 && rl.max_h_rate_khz == 81u16
+    assert rl.max_pixel_clock_mhz == 170u16
+
+    // Slot 2 & 3: ProductName + SerialNumber
+    let pname: MonitorTextView = blk.product_name() ?? fail EdidError.InvalidTimingParameter
+    assert pname.to_str() == "SyncMaster"
+    let sname: MonitorTextView = blk.serial_string() ?? fail EdidError.InvalidTimingParameter
+    assert sname.to_str() == "HS3P701105"
+    assert blk.extension_count() == 0u8
+}
+
+test "upstream_card0_edp_1_sharp_cp437_edid14" {
+    let blk: EdidBlockView = EdidBlockView.parse(CARD0_EDP_1)?
+    let h: EdidHeader = blk.header()
+    assert h.manufacturer == [0x53u8, 0x48u8, 0x50u8] // "SHP"
+    assert h.product_code == 5193u16
+    assert h.serial_number == 0u32
+    assert h.manufacture_week == 32u8 && h.manufacture_year == 2015u16
+    assert h.edid_version == 1u8 && h.edid_revision == 4u8
+    assert h.is_edid_1_4()
+
+    let d: DisplayParams = blk.display_params()
+    assert d.is_digital()
+    assert d.video_input_raw == 165u8 // 0xA5 = Digital, 8-bit, DisplayPort
+    match d.video_input() {
+        .Digital(dig) => {
+            assert dig.color_depth == .Bits8
+            assert dig.interface == .DisplayPort
+        }
+        .Analog(_) => assert false,
+    }
+    assert d.max_h_cm == 29u8 && d.max_v_cm == 17u8
+
+    let dtd: DetailedTimingDescriptor = blk.preferred_timing() ?? fail EdidError.InvalidTimingParameter
+    assert dtd.pixel_clock_khz() == 138500u32
+    assert dtd.h_active == 1920u16 && dtd.h_blank == 160u16
+    assert dtd.v_active == 1080u16 && dtd.v_blank == 31u16
+    assert dtd.h_front_porch == 48u16 && dtd.h_sync_width == 32u16
+    assert dtd.v_front_porch == 3u8 && dtd.v_sync_width == 5u8
+    assert dtd.h_size_mm == 294u16 && dtd.v_size_mm == 165u16
+    assert dtd.refresh_rate_mhz() == 59933u32
+
+    assert blk.descriptor(1u64) is .Some(.Monitor(.Dummy))
+    match blk.descriptor(2u64) {
+        .Some(.Monitor(.UnspecifiedText(tv))) => {
+            // Byte 0x80 in CP437 decodes to 'Ç' (U+00C7)
+            assert tv.to_str() == "DJCP6ÇLQ133M1"
+        }
+        _ => assert false,
+    }
+    match blk.descriptor(3u64) {
+        .Some(.Monitor(.ManufacturerDefined { tag, payload })) => {
+            assert tag == 0u8 && payload.len() == 13u64
+            assert payload[0u64] == 2u8 && payload[1u64] == 65u8 && payload[3u64] == 40u8
+        }
+        _ => assert false,
+    }
+}
+
+test "upstream_card0_lvds_1_chimei_dual_dtd" {
+    let blk: EdidBlockView = EdidBlockView.parse(CARD0_LVDS_1)?
+    let h: EdidHeader = blk.header()
+    assert h.manufacturer == [0x43u8, 0x4Du8, 0x4Eu8] // "CMN"
+    assert h.edid_version == 1u8 && h.edid_revision == 4u8
+
+    let d0: DetailedTimingDescriptor = blk.preferred_timing() ?? fail EdidError.InvalidTimingParameter
+    assert d0.h_active == 1600u16 && d0.v_active == 900u16
+    assert d0.refresh_rate_mhz() == 60035u32
+
+    match blk.descriptor(1u64) {
+        .Some(.DetailedTiming(d1)) => {
+            assert d1.h_active == 1600u16 && d1.v_active == 900u16
+            assert d1.refresh_rate_mhz() == 40019u32
+        }
+        _ => assert false,
+    }
+    assert blk.descriptor(2u64) is .Some(.Monitor(.ManufacturerDefined { tag: 0u8, .. }))
+    assert blk.descriptor(3u64) is .Some(.Monitor(.ManufacturerDefined { tag: 2u8, .. }))
+}
+
+test "upstream_card0_dp_3_acer_with_cta861_extension" {
+    let doc: EdidDocumentView = EdidDocumentView.parse(CARD0_DP_3)?
+    let h: EdidHeader = doc.base.header()
+    assert h.manufacturer == [0x41u8, 0x43u8, 0x52u8] // "ACR"
+    assert doc.extension_count() == 1u8
+    assert doc.block_count() == 2u64
+    let pname: MonitorTextView = doc.base.product_name() ?? fail EdidError.InvalidTimingParameter
+    assert pname.to_str() == "G236HL"
+    let sname: MonitorTextView = doc.base.serial_string() ?? fail EdidError.InvalidTimingParameter
+    assert sname.to_str() == "LVNEE0052482"
+
+    // Verify CTA-861 rev 3 extension block
+    let cta: CtaExtensionView = doc.cta_extension(0u64) ?? fail EdidError.InvalidExtensionTag { expected: 2u8, actual: 0u8 }
+    assert cta.revision() == 3u8
+    assert cta.dtd_offset() == 0x14u8
+    assert cta.underscan() && cta.basic_audio() && cta.ycbcr444() && cta.ycbcr422()
+    assert cta.native_dtd_count() == 2u8
+
+    let it: CtaDataBlockIter = cta.data_blocks()
+    // Block 0: Video Data Block (9 SVDs)
+    match it.next() {
+        .Some(.Video(v)) => {
+            assert v.svd_count() == 9u64
+            let svd7: CtaShortVideoDescriptor = v.svd(7u64) ?? fail EdidError.InvalidTimingParameter
+            assert svd7.vic == 31u8 && svd7.native // 0x9F = 128 + 31 (1080p50 native)
+            let svd8: CtaShortVideoDescriptor = v.svd(8u64) ?? fail EdidError.InvalidTimingParameter
+            assert svd8.vic == 16u8 && svd8.native // 0x90 = 128 + 16 (1080p60 native)
+        }
+        _ => assert false,
+    }
+    // Block 1: HDMI 1.4 VSDB (OUI 00-0C-03, CEC 1.0.0.0)
+    match it.next() {
+        .Some(.VendorSpecific(vs)) => {
+            assert vs.is_hdmi_14()
+            assert vs.hdmi_cec_physical_addr() == .Some(0x1000u16)
+        }
+        _ => assert false,
+    }
+    assert it.next().is_none()
+
+    // Trailing DTD in CTA-861 block: 1920x1080 @ 60 Hz
+    let dit: CtaDtdIter = cta.dtds()
+    let cta_dtd: DetailedTimingDescriptor = dit.next() ?? fail EdidError.InvalidTimingParameter
+    assert cta_dtd.h_active == 1920u16 && cta_dtd.v_active == 1080u16
+    assert cta_dtd.pixel_clock_khz() == 148500u32
+    assert cta_dtd.refresh_rate_mhz() == 60000u32
+    assert dit.next().is_none()
+
+    // Summary check
+    let sum: EdidSummary = scan_edid_summary(CARD0_DP_3)?
+    assert sum.manufacturer == [0x41u8, 0x43u8, 0x52u8]
+    assert sum.preferred_h == 1920u16 && sum.preferred_v == 1080u16
+    assert sum.dtd_count == 2u8 // 1 base + 1 CTA
+    assert sum.cta_extension_count == 1u8
+    assert sum.cta_vic_count == 9u8
+    assert sum.has_hdmi && !sum.has_hdmi_forum && sum.has_basic_audio
+}
+
+// ---------------------------------------------------------------------------
+// 2. PNP 15-Bit Manufacturer ID Codec Tests
+// ---------------------------------------------------------------------------
+
+test "pnp_15bit_encode_decode_known_vendors" {
+    let cases: [([u8; 3], u16); 9] = [
+        ([0x44u8, 0x45u8, 0x4Cu8], 0x10ACu16), // DEL
+        ([0x53u8, 0x41u8, 0x4Du8], 0x4C2Du16), // SAM
+        ([0x4Cu8, 0x47u8, 0x44u8], 0x30E4u16), // LGD
+        ([0x41u8, 0x50u8, 0x50u8], 0x0610u16), // APP
+        ([0x41u8, 0x55u8, 0x53u8], 0x06B3u16), // AUS
+        ([0x4Cu8, 0x45u8, 0x4Eu8], 0x30AEu16), // LEN
+        ([0x41u8, 0x43u8, 0x52u8], 0x0472u16), // ACR
+        ([0x41u8, 0x41u8, 0x41u8], 0x0421u16), // AAA
+        ([0x5Au8, 0x5Au8, 0x5Au8], 0x6B5Au16), // ZZZ
+    ]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let (code, expected_be) = cases[i]
+        let enc: u16 = encode_pnp_id(code)?
+        assert enc == expected_be
+        assert decode_pnp_id(enc) == code
+        i += 1u64
+    }
+}
+
+test "pnp_encode_rejects_non_uppercase_ascii" {
+    let r1: Result<u16, EdidError> = try { encode_pnp_id([0x64u8, 0x45u8, 0x4Cu8])? }
+    assert r1 is .Err(.InvalidManufacturerCode)
+    let r2: Result<u16, EdidError> = try { encode_pnp_id([0x44u8, 0x30u8, 0x4Cu8])? }
+    assert r2 is .Err(.InvalidManufacturerCode)
+    let r3: Result<u16, EdidError> = try { encode_pnp_id([0x44u8, 0x45u8, 0x5Bu8])? }
+    assert r3 is .Err(.InvalidManufacturerCode)
+}
+
+// ---------------------------------------------------------------------------
+// 3. DisplayParams, EDID 1.3 vs 1.4, Chromaticity, Established & Standard Timings
+// ---------------------------------------------------------------------------
+
+test "display_params_digital_all_depths_and_interfaces" {
+    let p10_dp: DisplayParams = DisplayParams {
+        video_input_raw: 0xB5u8, // bit7=1, depth=3 (10b), iface=5 (DP)
+        max_h_cm: 70u8,
+        max_v_cm: 39u8,
+        gamma_raw: 0xFFu8, // undefined / DI-EXT
+        features_raw: 0xFFu8,
+    }
+    assert p10_dp.is_digital()
+    assert p10_dp.gamma().is_none()
+    assert p10_dp.dpms_standby() && p10_dp.dpms_suspend() && p10_dp.dpms_active_off()
+    assert p10_dp.srgb_default() && p10_dp.preferred_timing_mode() && p10_dp.continuous_frequency()
+    assert p10_dp.digital_color_encoding() == .Rgb444YCbCr444YCbCr422
+    match p10_dp.video_input() {
+        .Digital(dig) => {
+            assert dig.color_depth == .Bits10
+            assert dig.interface == .DisplayPort
+        }
+        _ => assert false,
+    }
+
+    // HDMI-a 12-bit + landscape aspect ratio in EDID 1.4
+    let p12_hdmi: DisplayParams = DisplayParams {
+        video_input_raw: 0xC2u8, // depth=4 (12b), iface=2 (HDMI-a)
+        max_h_cm: 79u8, // (79+99)/100 = 1.78 (16:9)
+        max_v_cm: 0u8,
+        gamma_raw: 120u8,
+        features_raw: 0x0Au8,
+    }
+    match p12_hdmi.video_input() {
+        .Digital(dig) => assert dig.color_depth == .Bits12 && dig.interface == .HdmiA,
+        _ => assert false,
+    }
+    assert p12_hdmi.landscape_aspect_ratio() is .Some(ar) && ar > 1.77 && ar < 1.79
+    assert p12_hdmi.portrait_aspect_ratio().is_none()
+
+    // Portrait aspect ratio (max_h_cm == 0, max_v_cm == 79 -> 100/178 = 0.5618)
+    let p_port: DisplayParams = DisplayParams {
+        video_input_raw: 0x91u8, // 6b, DVI
+        max_h_cm: 0u8,
+        max_v_cm: 79u8,
+        gamma_raw: 100u8,
+        features_raw: 0x00u8,
+    }
+    assert p_port.portrait_aspect_ratio() is .Some(par) && par > 0.56 && par < 0.57
+}
+
+test "display_params_analog_signal_levels_and_sync_flags" {
+    let p: DisplayParams = DisplayParams {
+        video_input_raw: 0x5Fu8, // analog, sig=2 (1.0/0.4V), setup=1, sep=1, comp=1, sog=1, serr=1
+        max_h_cm: 40u8,
+        max_v_cm: 30u8,
+        gamma_raw: 150u8,
+        features_raw: 0x10u8, // NonRgbColor
+    }
+    assert !p.is_digital()
+    assert p.analog_display_type() == .NonRgbColor
+    match p.video_input() {
+        .Analog(a) => {
+            assert a.signal_level == .V1000_0400
+            assert a.blank_to_black_setup && a.separate_sync && a.composite_sync && a.sync_on_green && a.serrated_vsync
+        }
+        _ => assert false,
+    }
+}
+
+test "chromaticity_10bit_exact_packing_and_f64" {
+    let c: Chromaticity = Chromaticity {
+        red_x_raw: 0x3FFu16,   // 1023
+        red_y_raw: 0x201u16,   // 513
+        green_x_raw: 0x155u16, // 341
+        green_y_raw: 0x2AAu16, // 682
+        blue_x_raw: 0x09Au16,  // 154
+        blue_y_raw: 0x03Du16,  // 61
+        white_x_raw: 0x140u16, // 320 (0.3125 exact)
+        white_y_raw: 0x151u16, // 337
+    }
+    let buf: [u8; 128] = [0u8; 128]
+    let _ = SliceEdidWriter.write_base_block(mut buf, BaseBlockSpec { chromaticity: c })?
+    let blk: EdidBlockView = EdidBlockView.parse(buf)?
+    let out: Chromaticity = blk.chromaticity()
+    assert out == c
+    assert out.white_x() == 0.3125
+    assert out.red_x() > 0.999 && out.red_x() < 1.0
+}
+
+test "established_timings_all_17_vesa_modes_and_mfg_bits" {
+    let all: EstablishedTimings = EstablishedTimings { byte1: 0xFFu8, byte2: 0xFFu8, byte3: 0xA5u8 }
+    assert all.standard_count() == 17u8
+    assert all.manufacturer_flags() == 0x25u8
+    assert all.raw_24bit() == 0x00FF_FFA5u32
+    assert all.t720x400_70() && all.t720x400_88()
+    assert all.t640x480_60() && all.t640x480_67() && all.t640x480_72() && all.t640x480_75()
+    assert all.t800x600_56() && all.t800x600_60() && all.t800x600_72() && all.t800x600_75()
+    assert all.t832x624_75() && all.t1024x768_87i() && all.t1024x768_60() && all.t1024x768_70()
+    assert all.t1024x768_75() && all.t1280x1024_75() && all.t1152x870_75()
+
+    let none: EstablishedTimings = EstablishedTimings { byte1: 0u8, byte2: 0u8, byte3: 0u8 }
+    assert none.standard_count() == 0u8 && !none.t640x480_60()
+}
+
+test "standard_timings_edid_1_2_vs_1_3_and_1_4_aspect_ratio" {
+    // Aspect bits 00b: 1:1 in EDID 1.2, 16:10 in EDID 1.3 and 1.4
+    let st12: StandardTiming = StandardTiming.parse_pair(0x81u8, 0x00u8, 1u8, 2u8) ?? fail EdidError.InvalidTimingParameter
+    assert st12.h_active == 1280u16 && st12.v_active == 1280u16 && st12.aspect == .Ratio1x1 && st12.refresh_rate_hz == 60u8
+
+    let st13: StandardTiming = StandardTiming.parse_pair(0x81u8, 0x00u8, 1u8, 3u8) ?? fail EdidError.InvalidTimingParameter
+    assert st13.h_active == 1280u16 && st13.v_active == 800u16 && st13.aspect == .Ratio16x10 && st13.refresh_rate_hz == 60u8
+
+    let st14: StandardTiming = StandardTiming.parse_pair(0xD1u8, 0xC0u8, 1u8, 4u8) ?? fail EdidError.InvalidTimingParameter
+    assert st14.h_active == 1920u16 && st14.v_active == 1080u16 && st14.aspect == .Ratio16x9 && st14.refresh_rate_hz == 60u8
+
+    assert StandardTiming.parse_pair(0x01u8, 0x01u8, 1u8, 4u8).is_none()
+    assert StandardTiming.parse_pair(0x00u8, 0x00u8, 1u8, 4u8).is_none()
+
+    // Invalid encode parameters
+    let bad_w: Result<[u8; 2], EdidError> = try {
+        StandardTiming { h_active: 1921u16, v_active: 1080u16, aspect: .Ratio16x9, refresh_rate_hz: 60u8 }.encode()?
+    }
+    assert bad_w is .Err(.InvalidTimingParameter)
+    let bad_hz: Result<[u8; 2], EdidError> = try {
+        StandardTiming { h_active: 1920u16, v_active: 1080u16, aspect: .Ratio16x9, refresh_rate_hz: 144u8 }.encode()?
+    }
+    assert bad_hz is .Err(.InvalidTimingParameter)
+}
+
+test "model_year_flag_edid_1_4" {
+    let buf: [u8; 128] = [0u8; 128]
+    let _ = SliceEdidWriter.write_base_block(mut buf, BaseBlockSpec {
+        manufacture_week: 0xFFu8,
+        manufacture_year: 2026u16,
+    })?
+    let h: EdidHeader = EdidBlockView.parse(buf)?.header()
+    assert h.is_model_year && h.manufacture_week == 0xFFu8 && h.manufacture_year == 2026u16
+}
+
+// ---------------------------------------------------------------------------
+// 4. Detailed Timing Descriptors (4K60, 1440p165, 1080p240, UWQHD, Stereo/Sync)
+// ---------------------------------------------------------------------------
+
+test "dtd_4k60_1440p165_1080p240_uwqhd_refresh_rates" {
+    // 4K 60Hz CVT-RB: 3840x2160, h_blank=160, v_blank=62, pclk=533.25 MHz (53325)
+    let d4k: DetailedTimingDescriptor = DetailedTimingDescriptor {
+        pixel_clock_10khz: 53325u16,
+        h_active: 3840u16,
+        h_blank: 160u16,
+        v_active: 2160u16,
+        v_blank: 62u16,
+        h_front_porch: 48u16,
+        h_sync_width: 32u16,
+        v_front_porch: 3u8,
+        v_sync_width: 5u8,
+        h_size_mm: 697u16,
+        v_size_mm: 392u16,
+        h_border: 0u8,
+        v_border: 0u8,
+        flags: 0x1Eu8, // progressive, non-stereo, digital separate +H/+V
+    }
+    // 1440p 165Hz CVT-RBv2: 2560x1440, h_blank=80, v_blank=73, pclk=659.40 MHz -> fits 16-bit at 144Hz: 586.00 MHz (58600)
+    // 2560x1440 @ 165Hz exact with h_blank=80, v_blank=45 -> 2640*1485*165 = 646.866 MHz (64687 <= 65535!)
+    let d1440p165: DetailedTimingDescriptor = DetailedTimingDescriptor {
+        pixel_clock_10khz: 64687u16,
+        h_active: 2560u16,
+        h_blank: 80u16,
+        v_active: 1440u16,
+        v_blank: 45u16,
+        h_front_porch: 24u16,
+        h_sync_width: 32u16,
+        v_front_porch: 3u8,
+        v_sync_width: 5u8,
+        h_size_mm: 597u16,
+        v_size_mm: 336u16,
+        h_border: 0u8,
+        v_border: 0u8,
+        flags: 0x1Eu8,
+    }
+    // 1080p 240Hz: 1920x1080, h_blank=160, v_blank=64, pclk=571.08 MHz (57108)
+    let d1080p240: DetailedTimingDescriptor = DetailedTimingDescriptor {
+        pixel_clock_10khz: 57108u16,
+        h_active: 1920u16,
+        h_blank: 160u16,
+        v_active: 1080u16,
+        v_blank: 64u16,
+        h_front_porch: 48u16,
+        h_sync_width: 32u16,
+        v_front_porch: 3u8,
+        v_sync_width: 5u8,
+        h_size_mm: 544u16,
+        v_size_mm: 303u16,
+        h_border: 0u8,
+        v_border: 0u8,
+        flags: 0x1Au8,
+    }
+    // 3440x1440 UWQHD 120Hz: h_blank=160, v_blank=55, pclk=645.84 MHz (64584)
+    let duw: DetailedTimingDescriptor = DetailedTimingDescriptor {
+        pixel_clock_10khz: 64584u16,
+        h_active: 3440u16,
+        h_blank: 160u16,
+        v_active: 1440u16,
+        v_blank: 55u16,
+        h_front_porch: 48u16,
+        h_sync_width: 32u16,
+        v_front_porch: 3u8,
+        v_sync_width: 10u8,
+        h_size_mm: 797u16,
+        v_size_mm: 334u16,
+        h_border: 0u8,
+        v_border: 0u8,
+        flags: 0x1Eu8,
+    }
+
+    let buf: [u8; 128] = [0u8; 128]
+    let _ = SliceEdidWriter.write_base_block(mut buf, BaseBlockSpec {
+        descriptors: [
+            .DetailedTiming(d4k),
+            .DetailedTiming(d1440p165),
+            .DetailedTiming(d1080p240),
+            .DetailedTiming(duw),
+        ],
+    })?
+    let blk: EdidBlockView = EdidBlockView.parse(buf)?
+
+    match blk.descriptor(0u64) {
+        .Some(.DetailedTiming(x)) => {
+            assert x == d4k
+            assert x.refresh_rate_mhz() == 59996u32
+            assert x.h_back_porch() == 80u16 && x.v_back_porch() == 54u16
+        }
+        _ => assert false,
+    }
+    match blk.descriptor(1u64) {
+        .Some(.DetailedTiming(x)) => {
+            assert x == d1440p165
+            assert x.refresh_rate_mhz() == 165001u32
+        }
+        _ => assert false,
+    }
+    match blk.descriptor(2u64) {
+        .Some(.DetailedTiming(x)) => {
+            assert x == d1080p240
+            assert x.refresh_rate_mhz() == 239997u32
+        }
+        _ => assert false,
+    }
+    match blk.descriptor(3u64) {
+        .Some(.DetailedTiming(x)) => {
+            assert x == duw
+            assert x.refresh_rate_mhz() == 120000u32
+        }
+        _ => assert false,
+    }
+}
+
+test "dtd_6bit_vertical_porch_sync_and_all_stereo_sync_schemes" {
+    // Exercise upper 2 bits of 6-bit v_front_porch (51) and v_sync_width (42)
+    let d: DetailedTimingDescriptor = DetailedTimingDescriptor {
+        pixel_clock_10khz: 14850u16,
+        h_active: 1920u16,
+        h_blank: 900u16,
+        v_active: 1080u16,
+        v_blank: 200u16,
+        h_front_porch: 700u16, // > 255 -> exercises upper 2 bits
+        h_sync_width: 300u16,  // > 255 -> exercises upper 2 bits
+        v_front_porch: 51u8,   // > 15 -> exercises upper 2 bits (<< 4)
+        v_sync_width: 42u8,    // > 15 -> exercises upper 2 bits (<< 4)
+        h_size_mm: 3000u16,
+        v_size_mm: 2000u16,
+        h_border: 4u8,
+        v_border: 2u8,
+        flags: 0xFFu8, // interlaced, SideBySideInterleaved, DigitalSeparate +V/+H
+    }
+    let slot: [u8; 18] = [0u8; 18]
+    encode_dtd_into(mut slot, 0u64, d)?
+    let out: DetailedTimingDescriptor = DetailedTimingDescriptor.parse(slot)?
+    assert out == d
+    assert out.interlaced()
+    assert out.stereo() == .SideBySideInterleaved
+    assert out.sync_scheme() == .DigitalSeparate { v_positive: true, h_positive: true }
+
+    // Check remaining stereo modes & sync schemes
+    let d_s1: DetailedTimingDescriptor = DetailedTimingDescriptor { pixel_clock_10khz: 1u16, h_active: 0u16, h_blank: 0u16, v_active: 0u16, v_blank: 0u16, h_front_porch: 0u16, h_sync_width: 0u16, v_front_porch: 0u8, v_sync_width: 0u8, h_size_mm: 0u16, v_size_mm: 0u16, h_border: 0u8, v_border: 0u8, flags: 0x24u8 }
+    assert d_s1.stereo() == .FieldSequentialRight
+    assert d_s1.sync_scheme() == .AnalogComposite { serrated: true, sync_on_rgb: false }
+    assert d_s1.refresh_rate_mhz() == 0u32 // zero denominator safe
+
+    let d_s2: DetailedTimingDescriptor = DetailedTimingDescriptor { pixel_clock_10khz: 1u16, h_active: 0u16, h_blank: 0u16, v_active: 0u16, v_blank: 0u16, h_front_porch: 0u16, h_sync_width: 0u16, v_front_porch: 0u8, v_sync_width: 0u8, h_size_mm: 0u16, v_size_mm: 0u16, h_border: 0u8, v_border: 0u8, flags: 0x4Au8 }
+    assert d_s2.stereo() == .FieldSequentialLeft
+    assert d_s2.sync_scheme() == .BipolarAnalogComposite { serrated: false, sync_on_rgb: true }
+
+    let d_s3: DetailedTimingDescriptor = DetailedTimingDescriptor { pixel_clock_10khz: 1u16, h_active: 0u16, h_blank: 0u16, v_active: 0u16, v_blank: 0u16, h_front_porch: 0u16, h_sync_width: 0u16, v_front_porch: 0u8, v_sync_width: 0u8, h_size_mm: 0u16, v_size_mm: 0u16, h_border: 0u8, v_border: 0u8, flags: 0x76u8 }
+    assert d_s3.stereo() == .FourWayInterleaved
+    assert d_s3.sync_scheme() == .DigitalComposite { serrated: true, h_positive: true }
+}
+
+// ---------------------------------------------------------------------------
+// 5. All Monitor Descriptors (0xFD, 0xFB, 0xFA, 0xF9, 0xF8, 0xF7, 0x10, 0x55)
+// ---------------------------------------------------------------------------
+
+test "monitor_descriptor_range_limits_edid_1_4_high_refresh_offsets" {
+    let rl_in: RangeLimitsDescriptor = RangeLimitsDescriptor {
+        min_v_rate_hz: 48u16,
+        max_v_rate_hz: 360u16, // > 255 -> requires EDID 1.4 byte-4 v_off=2!
+        min_h_rate_khz: 30u16,
+        max_h_rate_khz: 420u16, // > 255 -> requires EDID 1.4 byte-4 h_off=2!
+        max_pixel_clock_mhz: 1200u16,
+        timing_support_flag: 0x04u8, // CVT
+        offset_flags: 0x0Au8,
+    }
+    let buf: [u8; 128] = [0u8; 128]
+    let _ = SliceEdidWriter.write_base_block(mut buf, BaseBlockSpec {
+        descriptors: [.RangeLimits(rl_in), .Dummy, .Dummy, .Dummy],
+    })?
+    let blk: EdidBlockView = EdidBlockView.parse(buf)?
+    let rl: RangeLimitsDescriptor = blk.range_limits() ?? fail EdidError.InvalidTimingParameter
+    assert rl.min_v_rate_hz == 48u16 && rl.max_v_rate_hz == 360u16
+    assert rl.min_h_rate_khz == 30u16 && rl.max_h_rate_khz == 420u16
+    assert rl.max_pixel_clock_mhz == 1200u16
+    assert rl.timing_support_flag == 0x04u8
+    assert rl.offset_flags == 0x0Au8
+}
+
+test "monitor_descriptors_whitepoint_stdtimings_colormanagement_cvt_est3_unknown" {
+    // 0xFB WhitePoint
+    let wp_raw: [u8; 18] = [
+        0u8, 0u8, 0u8, 0xFBu8, 0u8,
+        1u8, 0x05u8, 0x50u8, 0x54u8, 120u8, // idx=1, x=(0x50<<2)|1=321, y=(0x54<<2)|1=337, gamma=2.2
+        2u8, 0x0Au8, 0x48u8, 0x4Cu8, 100u8, // idx=2, x=(0x48<<2)|2=290, y=(0x4C<<2)|2=306, gamma=2.0
+        0x0Au8, 0x20u8, 0x20u8,
+    ]
+    match parse_descriptor_slot(wp_raw)? {
+        .Monitor(.WhitePoint(wp)) => {
+            assert wp.first.index == 1u8 && wp.first.x_raw == 321u16 && wp.first.y_raw == 337u16
+            assert wp.first.gamma() > 2.19 && wp.first.gamma() < 2.21
+            assert wp.second.index == 2u8 && wp.second.x_raw == 290u16 && wp.second.y_raw == 306u16
+        }
+        _ => assert false,
+    }
+
+    // 0xFA Additional Standard Timings (6 slots)
+    let st_raw: [u8; 18] = [
+        0u8, 0u8, 0u8, 0xFAu8, 0u8,
+        0xD1u8, 0xC0u8, // 1920x1080@60 16:9
+        0xA9u8, 0x40u8, // 1600x1200@60 4:3
+        0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8,
+        0x0Au8,
+    ]
+    match parse_descriptor_slot(st_raw)? {
+        .Monitor(.StandardTimings(raw12)) => {
+            let t0: StandardTiming = decode_extra_standard_timing(raw12, 0u64, 1u8, 4u8) ?? fail EdidError.InvalidTimingParameter
+            assert t0.h_active == 1920u16 && t0.v_active == 1080u16
+            let t1: StandardTiming = decode_extra_standard_timing(raw12, 1u64, 1u8, 4u8) ?? fail EdidError.InvalidTimingParameter
+            assert t1.h_active == 1600u16 && t1.v_active == 1200u16
+            assert decode_extra_standard_timing(raw12, 2u64, 1u8, 4u8).is_none()
+        }
+        _ => assert false,
+    }
+
+    // 0xF9 Color Management Data
+    let cm_raw: [u8; 18] = [
+        0u8, 0u8, 0u8, 0xF9u8, 0u8,
+        0x03u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8,
+    ]
+    match parse_descriptor_slot(cm_raw)? {
+        .Monitor(.ColorManagement(cm)) => {
+            assert cm.version == 3u8 && cm.red_a3 == 0x0201u16 && cm.blue_a2 == 0x0C0Bu16
+        }
+        _ => assert false,
+    }
+
+    // 0xF8 CVT 3-Byte Timing Codes (1080 lines -> (1080/2 - 1) = 539 = 0x21B)
+    let cvt_raw: [u8; 18] = [
+        0u8, 0u8, 0u8, 0xF8u8, 0u8,
+        0x01u8,
+        0x1Bu8, 0x24u8, 0x28u8, // lines=1080, aspect=1 (16:9), pref=1 (60Hz), mask=0x08 (60Hz)
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    match parse_descriptor_slot(cvt_raw)? {
+        .Monitor(.CvtTimings(cvt)) => {
+            assert cvt.version == 1u8
+            assert cvt.entries[0u64].active_lines == 1080u16
+            assert cvt.entries[0u64].aspect_code == 1u8
+            assert cvt.entries[0u64].preferred_rate_code == 1u8
+            assert cvt.entries[1u64].active_lines == 0u16
+        }
+        _ => assert false,
+    }
+
+    // 0xF7 Established Timings III
+    let e3_raw: [u8; 18] = [
+        0u8, 0u8, 0u8, 0xF7u8, 0u8,
+        0x0Au8, 0xAAu8, 0x55u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    match parse_descriptor_slot(e3_raw)? {
+        .Monitor(.EstablishedTimingsIII(mask6)) => {
+            assert mask6.len() == 6u64 && mask6[0u64] == 0xAAu8 && mask6[5u64] == 0x44u8
+        }
+        _ => assert false,
+    }
+
+    // Unknown tag 0x55
+    let unk_raw: [u8; 18] = [
+        0u8, 0u8, 0u8, 0x55u8, 0u8,
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8,
+    ]
+    match parse_descriptor_slot(unk_raw)? {
+        .Monitor(.Unknown { tag, payload }) => {
+            assert tag == 0x55u8 && payload.len() == 13u64 && payload[12u64] == 13u8
+        }
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Error & Validation Path Tests
+// ---------------------------------------------------------------------------
+
+test "base_block_rejects_truncated_bad_header_and_bad_checksum" {
+    let short: [u8; 127] = [0u8; 127]
+    let r_short: Result<EdidBlockView, EdidError> = try { EdidBlockView.parse(short)? }
+    assert r_short is .Err(.Truncated { needed: 128u64, available: 127u64 })
+
+    let bad_hdr: [u8; 128] = CARD0_VGA_1
+    bad_hdr[0u64] = 0xFFu8
+    let r_hdr: Result<EdidBlockView, EdidError> = try { EdidBlockView.parse(bad_hdr)? }
+    assert r_hdr is .Err(.InvalidHeader)
+
+    let bad_cs: [u8; 128] = CARD0_VGA_1
+    bad_cs[127u64] = bad_cs[127u64] ^ 0x01u8
+    let r_cs: Result<EdidBlockView, EdidError> = try { EdidBlockView.parse(bad_cs)? }
+    assert r_cs is .Err(.InvalidChecksum { block_index: 0u8, .. })
+
+    // parse_unchecked_checksum still allows diagnostic inspection of bad checksum block
+    let diag: EdidBlockView = EdidBlockView.parse_unchecked_checksum(bad_cs)?
+    assert diag.header().manufacturer == [0x53u8, 0x41u8, 0x4Du8]
+}
+
+test "monitor_text_trimmed_ascii_and_cp437_edge_cases" {
+    // Full 13-byte ASCII without trailing 0x0A
+    let full13: [u8; 13] = [
+        0x55u8, 0x4Cu8, 0x54u8, 0x52u8, 0x41u8, 0x53u8, 0x48u8, 0x41u8, 0x52u8, 0x50u8, 0x33u8, 0x32u8, 0x4Bu8,
+    ] // "ULTRASHARP32K"
+    let tv: MonitorTextView = MonitorTextView { raw: full13 }
+    assert tv.trimmed_ascii().len() == 13u64
+    assert tv.to_str() == "ULTRASHARP32K"
+
+    // Leading/trailing spaces + 0x0A terminator
+    let padded: [u8; 13] = [
+        0x20u8, 0x4Cu8, 0x47u8, 0x20u8, 0x4Fu8, 0x4Cu8, 0x45u8, 0x44u8, 0x0Au8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    ]
+    let tv2: MonitorTextView = MonitorTextView { raw: padded }
+    assert tv2.trimmed_ascii().len() == 7u64 // "LG OLED"
+    assert tv2.to_str() == "LG OLED"
+
+    // Buffer too small rejected cleanly
+    let tiny: [u8; 3] = [0u8; 3]
+    let r_small: Result<u64, EdidError> = try { tv2.write_cp437_utf8_into(mut tiny)? }
+    assert r_small is .Err(.BufferTooSmall { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 7. Additional Base Block & CP437 / Iterator / Enum Edge Cases
+// ---------------------------------------------------------------------------
+
+test "cp437_forward_unicode_mapping_multibyte_utf8" {
+    // 1-byte ASCII, 2-byte Latin-1/Greek (0x80='Ç', 0xE0='α'), 3-byte Box/Symbols (0x01='☺', 0xB0='░', 0xFE='■')
+    assert cp437_to_unicode(0x41u8) == 0x0041u32
+    assert cp437_to_unicode(0x80u8) == 0x00C7u32
+    assert cp437_to_unicode(0xE0u8) == 0x03B1u32
+    assert cp437_to_unicode(0x01u8) == 0x263Au32
+    assert cp437_to_unicode(0xB0u8) == 0x2591u32
+    assert cp437_to_unicode(0xFEu8) == 0x25A0u32
+
+    let raw: [u8; 13] = [0x01u8, 0x80u8, 0xE0u8, 0xB0u8, 0xFEu8, 0x0Au8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8]
+    let tv: MonitorTextView = MonitorTextView { raw }
+    let out: [u8; 40] = [0u8; 40]
+    let n: u64 = tv.write_cp437_utf8_into(mut out)?
+    // 3 + 2 + 2 + 3 + 3 = 13 UTF-8 bytes
+    assert n == 13u64
+    assert tv.to_str() == "☺Çα░■"
+}
+
+test "display_params_all_color_depths_and_interfaces" {
+    let depths: [(u8, ColorBitDepth); 8] = [
+        (0x80u8, .Undefined),
+        (0x90u8, .Bits6),
+        (0xA0u8, .Bits8),
+        (0xB0u8, .Bits10),
+        (0xC0u8, .Bits12),
+        (0xD0u8, .Bits14),
+        (0xE0u8, .Bits16),
+        (0xF0u8, .Reserved(7u8)),
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let (v, exp) = depths[i]
+        let p: DisplayParams = DisplayParams { video_input_raw: v, max_h_cm: 50u8, max_v_cm: 30u8, gamma_raw: 120u8, features_raw: 0u8 }
+        match p.video_input() {
+            .Digital(d) => assert d.color_depth == exp,
+            _ => assert false,
+        }
+        i += 1u64
+    }
+
+    let ifaces: [(u8, DigitalInterface); 7] = [
+        (0x80u8, .Undefined),
+        (0x81u8, .Dvi),
+        (0x82u8, .HdmiA),
+        (0x83u8, .HdmiB),
+        (0x84u8, .Mddi),
+        (0x85u8, .DisplayPort),
+        (0x8Fu8, .Reserved(15u8)),
+    ]
+    let j: u64 = 0u64
+    while j < 7u64 {
+        let (v, exp) = ifaces[j]
+        let p: DisplayParams = DisplayParams { video_input_raw: v, max_h_cm: 50u8, max_v_cm: 30u8, gamma_raw: 120u8, features_raw: 0u8 }
+        match p.video_input() {
+            .Digital(d) => assert d.interface == exp,
+            _ => assert false,
+        }
+        j += 1u64
+    }
+}
+
+test "display_params_all_analog_signal_levels_and_color_encodings" {
+    let sigs: [(u8, AnalogSignalLevel); 4] = [
+        (0x00u8, .V0700_0300),
+        (0x20u8, .V0714_0286),
+        (0x40u8, .V1000_0400),
+        (0x60u8, .V0700_0000),
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let (v, exp) = sigs[i]
+        let p: DisplayParams = DisplayParams { video_input_raw: v, max_h_cm: 40u8, max_v_cm: 30u8, gamma_raw: 120u8, features_raw: (i.to_u8() << 3u8) }
+        match p.video_input() {
+            .Analog(a) => assert a.signal_level == exp,
+            _ => assert false,
+        }
+        i += 1u64
+    }
+    let p0: DisplayParams = DisplayParams { video_input_raw: 0x80u8, max_h_cm: 0u8, max_v_cm: 0u8, gamma_raw: 120u8, features_raw: 0x00u8 }
+    let p1: DisplayParams = DisplayParams { video_input_raw: 0x80u8, max_h_cm: 0u8, max_v_cm: 0u8, gamma_raw: 120u8, features_raw: 0x08u8 }
+    let p2: DisplayParams = DisplayParams { video_input_raw: 0x80u8, max_h_cm: 0u8, max_v_cm: 0u8, gamma_raw: 120u8, features_raw: 0x10u8 }
+    let p3: DisplayParams = DisplayParams { video_input_raw: 0x80u8, max_h_cm: 0u8, max_v_cm: 0u8, gamma_raw: 120u8, features_raw: 0x18u8 }
+    assert p0.digital_color_encoding() == .Rgb444
+    assert p1.digital_color_encoding() == .Rgb444YCbCr444
+    assert p2.digital_color_encoding() == .Rgb444YCbCr422
+    assert p3.digital_color_encoding() == .Rgb444YCbCr444YCbCr422
+    assert p0.analog_display_type() == .MonochromeOrGrayscale
+    assert p3.analog_display_type() == .Undefined
+    assert p0.landscape_aspect_ratio().is_none() && p0.portrait_aspect_ratio().is_none()
+}
+
+test "dtd_remaining_stereo_modes_and_back_porch_saturation" {
+    // TwoWayInterleavedRightEven (hi=1, lo=1 -> 0x21), TwoWayInterleavedLeftEven (hi=2, lo=1 -> 0x41)
+    let d1: DetailedTimingDescriptor = DetailedTimingDescriptor { pixel_clock_10khz: 1000u16, h_active: 800u16, h_blank: 10u16, v_active: 600u16, v_blank: 5u16, h_front_porch: 20u16, h_sync_width: 20u16, v_front_porch: 10u8, v_sync_width: 10u8, h_size_mm: 200u16, v_size_mm: 150u16, h_border: 0u8, v_border: 0u8, flags: 0x21u8 }
+    assert d1.stereo() == .TwoWayInterleavedRightEven
+    assert d1.h_back_porch() == 0u16 // saturated
+    assert d1.v_back_porch() == 0u16 // saturated
+    assert d1.pixel_clock_hz() == 10_000_000u64
+
+    let d2: DetailedTimingDescriptor = DetailedTimingDescriptor { pixel_clock_10khz: 1000u16, h_active: 800u16, h_blank: 100u16, v_active: 600u16, v_blank: 50u16, h_front_porch: 20u16, h_sync_width: 30u16, v_front_porch: 5u8, v_sync_width: 5u8, h_size_mm: 200u16, v_size_mm: 150u16, h_border: 0u8, v_border: 0u8, flags: 0x41u8 }
+    assert d2.stereo() == .TwoWayInterleavedLeftEven
+    assert d2.h_back_porch() == 50u16 && d2.v_back_porch() == 40u16
+}
+
+test "standard_timing_iter_and_descriptor_iter_bounds" {
+    let blk: EdidBlockView = EdidBlockView.parse(CARD0_VGA_1)?
+    let sit: StandardTimingIter = blk.standard_timings()
+    let st_count: u64 = 0u64
+    loop {
+        let .Some(_) = sit.next() else { break }
+        st_count += 1u64
+    }
+    assert st_count == 4u64
+    assert blk.standard_timing(8u64).is_none()
+    assert blk.descriptor(4u64).is_none()
+    assert blk.raw_bytes().len() == 128u64
+    assert blk.checksum_byte() == 0xDAu8
+
+    let dit: DescriptorIter = blk.descriptors()
+    let d_count: u64 = 0u64
+    loop {
+        let .Some(_) = dit.next() else { break }
+        d_count += 1u64
+    }
+    assert d_count == 4u64
+}
+
+test "standard_timing_all_four_aspect_ratios_encode_decode" {
+    let cases: [StandardTiming; 4] = [
+        StandardTiming { h_active: 1680u16, v_active: 1050u16, aspect: .Ratio16x10, refresh_rate_hz: 60u8 },
+        StandardTiming { h_active: 1600u16, v_active: 1200u16, aspect: .Ratio4x3, refresh_rate_hz: 75u8 },
+        StandardTiming { h_active: 1280u16, v_active: 1024u16, aspect: .Ratio5x4, refresh_rate_hz: 85u8 },
+        StandardTiming { h_active: 1920u16, v_active: 1080u16, aspect: .Ratio16x9, refresh_rate_hz: 120u8 },
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let pair: [u8; 2] = cases[i].encode()?
+        let dec: StandardTiming = StandardTiming.parse_pair(pair[0u64], pair[1u64], 1u8, 4u8) ?? fail EdidError.InvalidTimingParameter
+        assert dec == cases[i]
+        i += 1u64
+    }
+}
+
+test "range_limits_edid_1_4_both_min_and_max_over_255" {
+    let rl_in: RangeLimitsDescriptor = RangeLimitsDescriptor {
+        min_v_rate_hz: 300u16,
+        max_v_rate_hz: 480u16,
+        min_h_rate_khz: 280u16,
+        max_h_rate_khz: 500u16,
+        max_pixel_clock_mhz: 2000u16,
+        timing_support_flag: 0x04u8,
+        offset_flags: 0x0Fu8,
+    }
+    let buf: [u8; 128] = [0u8; 128]
+    let _ = SliceEdidWriter.write_base_block(mut buf, BaseBlockSpec {
+        descriptors: [.RangeLimits(rl_in), .Dummy, .Dummy, .Dummy],
+    })?
+    let blk: EdidBlockView = EdidBlockView.parse(buf)?
+    let rl: RangeLimitsDescriptor = blk.range_limits() ?? fail EdidError.InvalidTimingParameter
+    assert rl.min_v_rate_hz == 300u16 && rl.max_v_rate_hz == 480u16
+    assert rl.min_h_rate_khz == 280u16 && rl.max_h_rate_khz == 500u16
+    assert rl.offset_flags == 0x0Fu8
+}
+
+test "parse_descriptor_slot_and_verify_block_checksum_short_inputs" {
+    let short17: [u8; 17] = [0u8; 17]
+    let r1: Result<Descriptor, EdidError> = try { parse_descriptor_slot(short17)? }
+    assert r1 is .Err(.Truncated { needed: 18u64, available: 17u64 })
+
+    let r2: Result<DetailedTimingDescriptor, EdidError> = try { DetailedTimingDescriptor.parse(short17)? }
+    assert r2 is .Err(.Truncated { needed: 18u64, available: 17u64 })
+
+    assert !verify_block_checksum(short17)
+    assert !has_edid_header([0x00u8, 0xFFu8])
+    assert decode_extra_standard_timing([0u8; 4], 5u64, 1u8, 4u8).is_none()
+}

@@ -1,0 +1,695 @@
+/// CTA-861 Extension Block zero-allocation views (`CtaExtensionView`,
+/// `CtaDataBlockIter`, `CtaDtdIter`, Audio SADs, Video VICs, HDMI / HDMI Forum
+/// Vendor-Specific Data Blocks, Speaker Allocation, Extended HDR Static
+/// Metadata / Colorimetry / Video Capability), full multi-block
+/// `EdidDocumentView`, and single-pass zero-alloc `scan_edid_summary`.
+namespace edid_display
+
+// ---------------------------------------------------------------------------
+// 1. CTA-861 Typed Data Block Views
+// ---------------------------------------------------------------------------
+
+/// 3-byte CTA-861 Short Audio Descriptor (SAD) inside an Audio Data Block (tag 1).
+@derive(Copy, Eq, Show)
+pub struct CtaShortAudioDescriptor {
+    /// Audio format code (`1` = LPCM, `2` = AC-3, `10` = E-AC-3/Atmos, `12` = TrueHD, etc.).
+    pub format_code: u8,
+    /// Maximum audio channels (`1..=8`).
+    pub max_channels: u8,
+    /// Supported sampling frequency bitmask (bits 6..0: 192..32 kHz).
+    pub sample_rates_mask: u8,
+    /// Format-specific byte 2 (LPCM bit depths, max bitrate / 8 kHz, or codec profile).
+    pub detail_byte: u8,
+}
+
+/// 1-byte CTA-861 Short Video Descriptor (SVD) inside a Video Data Block (tag 2).
+@derive(Copy, Eq, Show)
+pub struct CtaShortVideoDescriptor {
+    /// CTA-861 Video Identification Code (`1..=253`).
+    pub vic: u8,
+    /// `true` if flagged as a native format (`raw >= 129 && raw <= 192`).
+    pub native: bool,
+}
+
+/// Decode a single CTA-861 Short Video Descriptor byte per CTA-861-F/G rules.
+@inline(always)
+pub fn decode_cta_svd(raw: u8) -> CtaShortVideoDescriptor {
+    if raw >= 129u8 && raw <= 192u8 {
+        CtaShortVideoDescriptor { vic: raw & 0x7Fu8, native: true }
+    } else if raw >= 1u8 && raw <= 64u8 {
+        CtaShortVideoDescriptor { vic: raw, native: false }
+    } else {
+        CtaShortVideoDescriptor { vic: raw, native: false }
+    }
+}
+
+/// Zero-copy view over a CTA-861 Audio Data Block (tag 1, 3 bytes per SAD).
+@derive(Copy)
+pub struct CtaAudioBlockView {
+    pub raw: [u8],
+}
+
+@inline(always)
+pub fn CtaAudioBlockView.sad_count(me: CtaAudioBlockView) -> u64 {
+    me.raw.len() / 3u64
+}
+
+pub fn CtaAudioBlockView.sad(me: CtaAudioBlockView, index: u64) -> Option<CtaShortAudioDescriptor> {
+    let off: u64 = index * 3u64
+    if off + 3u64 > me.raw.len() {
+        return .None
+    }
+    let b0: u8 = me.raw[off]
+    .Some(CtaShortAudioDescriptor {
+        format_code: (b0 >> 3u8) & 0x0Fu8,
+        max_channels: (b0 & 0x07u8) + 1u8,
+        sample_rates_mask: me.raw[off + 1u64] & 0x7Fu8,
+        detail_byte: me.raw[off + 2u64],
+    })
+}
+
+/// Zero-copy view over a CTA-861 Video Data Block (tag 2, 1 byte per SVD).
+@derive(Copy)
+pub struct CtaVideoBlockView {
+    pub raw: [u8],
+}
+
+@inline(always)
+pub fn CtaVideoBlockView.svd_count(me: CtaVideoBlockView) -> u64 {
+    me.raw.len()
+}
+
+@inline(always)
+pub fn CtaVideoBlockView.svd(me: CtaVideoBlockView, index: u64) -> Option<CtaShortVideoDescriptor> {
+    if index >= me.raw.len() {
+        return .None
+    }
+    .Some(decode_cta_svd(me.raw[index]))
+}
+
+/// Zero-copy view over a CTA-861 Vendor-Specific Data Block (tag 3).
+@derive(Copy)
+pub struct CtaVendorBlockView {
+    /// 24-bit IEEE OUI decoded from LSB-first wire bytes (`0x000C03` = HDMI 1.4, `0xC45DD8` = HDMI Forum).
+    pub oui: u32,
+    /// Vendor payload bytes following the 3-byte IEEE OUI.
+    pub payload: [u8],
+}
+
+@inline(always)
+pub fn CtaVendorBlockView.is_hdmi_14(me: CtaVendorBlockView) -> bool {
+    me.oui == OUI_HDMI_LICENSING
+}
+
+@inline(always)
+pub fn CtaVendorBlockView.is_hdmi_forum(me: CtaVendorBlockView) -> bool {
+    me.oui == OUI_HDMI_FORUM
+}
+
+/// HDMI 1.4 CEC Physical Address (`A.B.C.D` as big-endian `u16`), if HDMI 1.4 and len >= 2.
+@inline(always)
+pub fn CtaVendorBlockView.hdmi_cec_physical_addr(me: CtaVendorBlockView) -> Option<u16> {
+    if me.is_hdmi_14() && me.payload.len() >= 2u64 {
+        .Some(std.bytes.load_u16_be(me.payload, 0u64))
+    } else {
+        .None
+    }
+}
+
+/// HDMI 1.4 Max TMDS clock in MHz (`payload[3] * 5`), if present and non-zero.
+@inline(always)
+pub fn CtaVendorBlockView.hdmi_max_tmds_mhz(me: CtaVendorBlockView) -> Option<u16> {
+    if me.is_hdmi_14() && me.payload.len() >= 4u64 && me.payload[3u64] != 0u8 {
+        .Some(me.payload[3u64].to_u16() * 5u16)
+    } else {
+        .None
+    }
+}
+
+/// HDMI Forum VSDB version byte (`payload[0]`), if HDMI Forum and len >= 1.
+@inline(always)
+pub fn CtaVendorBlockView.hdmi_forum_version(me: CtaVendorBlockView) -> Option<u8> {
+    if me.is_hdmi_forum() && me.payload.len() >= 1u64 {
+        .Some(me.payload[0u64])
+    } else {
+        .None
+    }
+}
+
+/// HDMI Forum Max TMDS Character Rate in MHz (`payload[1] * 5`), if present and non-zero.
+@inline(always)
+pub fn CtaVendorBlockView.hdmi_forum_max_tmds_mhz(me: CtaVendorBlockView) -> Option<u16> {
+    if me.is_hdmi_forum() && me.payload.len() >= 2u64 && me.payload[1u64] != 0u8 {
+        .Some(me.payload[1u64].to_u16() * 5u16)
+    } else {
+        .None
+    }
+}
+
+/// HDMI Forum SCDC Present flag (`payload[2] bit 7`).
+@inline(always)
+pub fn CtaVendorBlockView.hdmi_forum_scdc_present(me: CtaVendorBlockView) -> bool {
+    me.is_hdmi_forum() && me.payload.len() >= 3u64 && (me.payload[2u64] & 0x80u8) != 0u8
+}
+
+/// HDMI Forum CinemaVRR / MDelta / VRR min indicator (`payload[5] & 0x3F != 0 || payload[4] & 0x40 != 0`).
+@inline(always)
+pub fn CtaVendorBlockView.hdmi_forum_supports_vrr(me: CtaVendorBlockView) -> bool {
+    if !me.is_hdmi_forum() {
+        return false
+    }
+    let f4: bool = me.payload.len() >= 5u64 && (me.payload[4u64] & 0x40u8) != 0u8
+    let f5: bool = me.payload.len() >= 6u64 && (me.payload[5u64] & 0x3Fu8) != 0u8
+    f4 || f5
+}
+
+/// CTA-861 Speaker Allocation Data Block (tag 4, 3 bytes).
+@derive(Copy, Eq, Show)
+pub struct CtaSpeakerAllocation {
+    pub byte0: u8,
+    pub byte1: u8,
+    pub byte2: u8,
+}
+
+@inline(always)
+pub fn CtaSpeakerAllocation.fl_fr(me: CtaSpeakerAllocation) -> bool { (me.byte0 & 0x01u8) != 0u8 }
+@inline(always)
+pub fn CtaSpeakerAllocation.lfe(me: CtaSpeakerAllocation) -> bool { (me.byte0 & 0x02u8) != 0u8 }
+@inline(always)
+pub fn CtaSpeakerAllocation.fc(me: CtaSpeakerAllocation) -> bool { (me.byte0 & 0x04u8) != 0u8 }
+@inline(always)
+pub fn CtaSpeakerAllocation.bl_br(me: CtaSpeakerAllocation) -> bool { (me.byte0 & 0x08u8) != 0u8 }
+@inline(always)
+pub fn CtaSpeakerAllocation.bc(me: CtaSpeakerAllocation) -> bool { (me.byte0 & 0x10u8) != 0u8 }
+@inline(always)
+pub fn CtaSpeakerAllocation.flc_frc(me: CtaSpeakerAllocation) -> bool { (me.byte0 & 0x20u8) != 0u8 }
+
+/// CTA-861 Extended Tag `0x00`: Video Capability Data Block.
+@derive(Copy, Eq, Show)
+pub struct CtaVideoCapability {
+    pub flags: u8,
+}
+
+@inline(always)
+pub fn CtaVideoCapability.quantization_selectable_rgb(me: CtaVideoCapability) -> bool {
+    (me.flags & 0x40u8) != 0u8
+}
+
+@inline(always)
+pub fn CtaVideoCapability.quantization_selectable_ycc(me: CtaVideoCapability) -> bool {
+    (me.flags & 0x80u8) != 0u8
+}
+
+/// CTA-861 Extended Tag `0x05`: Colorimetry Data Block.
+@derive(Copy, Eq, Show)
+pub struct CtaColorimetry {
+    pub flags0: u8,
+    pub flags1: u8,
+}
+
+@inline(always)
+pub fn CtaColorimetry.bt2020_rgb(me: CtaColorimetry) -> bool { (me.flags0 & 0x80u8) != 0u8 }
+@inline(always)
+pub fn CtaColorimetry.bt2020_ycc(me: CtaColorimetry) -> bool { (me.flags0 & 0x40u8) != 0u8 }
+@inline(always)
+pub fn CtaColorimetry.adobe_rgb(me: CtaColorimetry) -> bool { (me.flags0 & 0x10u8) != 0u8 }
+@inline(always)
+pub fn CtaColorimetry.dcip3_rgb(me: CtaColorimetry) -> bool { (me.flags1 & 0x80u8) != 0u8 }
+
+/// CTA-861 Extended Tag `0x06`: HDR Static Metadata Data Block.
+@derive(Copy, Eq, Show)
+pub struct CtaHdrStaticMetadata {
+    /// Supported EOTF bitmask (bit 0 = SDR, bit 1 = Traditional HDR, bit 2 = SMPTE ST 2084 PQ / HDR10, bit 3 = HLG).
+    pub eotf_mask: u8,
+    /// Supported Static Metadata Descriptors bitmask (bit 0 = Type 1).
+    pub descriptors_mask: u8,
+    /// Desired Content Max Luminance code (`0` if omitted).
+    pub max_luminance_raw: u8,
+    /// Desired Content Max Frame-Average Luminance code (`0` if omitted).
+    pub max_frame_avg_luminance_raw: u8,
+    /// Desired Content Min Luminance code (`0` if omitted).
+    pub min_luminance_raw: u8,
+}
+
+@inline(always)
+pub fn CtaHdrStaticMetadata.supports_sdr(me: CtaHdrStaticMetadata) -> bool {
+    (me.eotf_mask & 0x01u8) != 0u8
+}
+
+@inline(always)
+pub fn CtaHdrStaticMetadata.supports_hdr10_pq(me: CtaHdrStaticMetadata) -> bool {
+    (me.eotf_mask & 0x04u8) != 0u8
+}
+
+@inline(always)
+pub fn CtaHdrStaticMetadata.supports_hlg(me: CtaHdrStaticMetadata) -> bool {
+    (me.eotf_mask & 0x08u8) != 0u8
+}
+
+/// CTA-861 Extended Tag Data Block (`tag == 7`) dispatch.
+@derive(Copy)
+pub enum CtaExtendedBlockView {
+    VideoCapability(CtaVideoCapability)
+    Colorimetry(CtaColorimetry)
+    HdrStaticMetadata(CtaHdrStaticMetadata)
+    YCbCr420Video(CtaVideoBlockView)
+    YCbCr420CapMap([u8])
+    Other { pub ext_tag: u8, pub payload: [u8] }
+}
+
+/// CTA-861 Data Block Collection entry (`tags 1..=7`).
+@derive(Copy)
+pub enum CtaDataBlockView {
+    Audio(CtaAudioBlockView)
+    Video(CtaVideoBlockView)
+    VendorSpecific(CtaVendorBlockView)
+    SpeakerAllocation(CtaSpeakerAllocation)
+    VesaDtc([u8])
+    Extended(CtaExtendedBlockView)
+    Reserved { pub tag: u8, pub payload: [u8] }
+}
+
+// ---------------------------------------------------------------------------
+// 2. CtaExtensionView & Zero-Alloc Iterators
+// ---------------------------------------------------------------------------
+
+/// Zero-copy `@derive(Copy)` view over a 128-byte CTA-861 Extension Block (`tag == 0x02`).
+@derive(Copy)
+pub struct CtaExtensionView {
+    pub raw: [u8],
+}
+
+/// Parse and validate a 128-byte CTA-861 Extension Block (`tag == 0x02`, valid
+/// `dtd_offset`, and mod-256 checksum == 0). Zero heap allocations.
+pub fn CtaExtensionView.parse(data: [u8]) -> CtaExtensionView fails { EdidError } {
+    CtaExtensionView.parse_at_index(data, 1u8)?
+}
+
+/// Parse and validate a 128-byte CTA-861 Extension Block reporting `block_index` on checksum failure.
+pub fn CtaExtensionView.parse_at_index(data: [u8], block_index: u8) -> CtaExtensionView fails { EdidError } {
+    if data.len() < EDID_BLOCK_LEN {
+        fail .Truncated { needed: EDID_BLOCK_LEN, available: data.len() }
+    }
+    let block: [u8] = data[0u64..EDID_BLOCK_LEN]
+    if block[0u64] != EXT_TAG_CTA_861 {
+        fail .InvalidExtensionTag { expected: EXT_TAG_CTA_861, actual: block[0u64] }
+    }
+    let sum: u8 = checksum_sum_u8(block)
+    if sum != 0u8 {
+        fail .InvalidChecksum { block_index, sum }
+    }
+    let dtd_off: u8 = block[2u64]
+    if dtd_off != 0u8 && (dtd_off < 4u8 || dtd_off > 127u8) {
+        fail .InvalidCtaDtdOffset { dtd_offset: dtd_off }
+    }
+    CtaExtensionView { raw: block }
+}
+
+@inline(always)
+pub fn CtaExtensionView.tag(me: CtaExtensionView) -> u8 { me.raw[0u64] }
+@inline(always)
+pub fn CtaExtensionView.revision(me: CtaExtensionView) -> u8 { me.raw[1u64] }
+@inline(always)
+pub fn CtaExtensionView.dtd_offset(me: CtaExtensionView) -> u8 { me.raw[2u64] }
+@inline(always)
+pub fn CtaExtensionView.flags_raw(me: CtaExtensionView) -> u8 { me.raw[3u64] }
+@inline(always)
+pub fn CtaExtensionView.underscan(me: CtaExtensionView) -> bool { (me.raw[3u64] & 0x80u8) != 0u8 }
+@inline(always)
+pub fn CtaExtensionView.basic_audio(me: CtaExtensionView) -> bool { (me.raw[3u64] & 0x40u8) != 0u8 }
+@inline(always)
+pub fn CtaExtensionView.ycbcr444(me: CtaExtensionView) -> bool { (me.raw[3u64] & 0x20u8) != 0u8 }
+@inline(always)
+pub fn CtaExtensionView.ycbcr422(me: CtaExtensionView) -> bool { (me.raw[3u64] & 0x10u8) != 0u8 }
+@inline(always)
+pub fn CtaExtensionView.native_dtd_count(me: CtaExtensionView) -> u8 { me.raw[3u64] & 0x0Fu8 }
+
+/// Slice covering the CTA-861 Data Block Collection (`4..dtd_offset`, or empty if `dtd_offset <= 4`).
+@inline(always)
+pub fn CtaExtensionView.data_block_bytes(me: CtaExtensionView) -> [u8] {
+    let d: u64 = me.raw[2u64].to_u64()
+    if d <= 4u64 {
+        me.raw[0u64..0u64]
+    } else {
+        me.raw[4u64..d]
+    }
+}
+
+/// Zero-alloc iterator over CTA-861 Data Blocks in `4..dtd_offset`.
+@derive(Copy)
+pub struct CtaDataBlockIter {
+    priv buf: [u8],
+    priv pos: u64,
+}
+
+/// Create a zero-alloc iterator over the CTA-861 Data Block Collection.
+@inline(always)
+pub fn CtaExtensionView.data_blocks(me: CtaExtensionView) -> CtaDataBlockIter {
+    CtaDataBlockIter { buf: me.data_block_bytes(), pos: 0u64 }
+}
+
+/// Advance to the next `CtaDataBlockView`, terminating cleanly on malformed/truncated length.
+pub fn CtaDataBlockIter.next(mut me: CtaDataBlockIter) -> Option<CtaDataBlockView> {
+    if me.pos >= me.buf.len() {
+        return .None
+    }
+    let hdr: u8 = me.buf[me.pos]
+    let tag: u8 = (hdr >> 5u8) & 0x07u8
+    let len: u64 = (hdr & 0x1Fu8).to_u64()
+    let start: u64 = me.pos + 1u64
+    let end: u64 = start + len
+    if end > me.buf.len() {
+        me.pos = me.buf.len()
+        return .None
+    }
+    me.pos = end
+    let payload: [u8] = me.buf[start..end]
+    match tag {
+        1u8 => .Some(.Audio(CtaAudioBlockView { raw: payload })),
+        2u8 => .Some(.Video(CtaVideoBlockView { raw: payload })),
+        3u8 => if payload.len() >= 3u64 {
+            let oui: u32 = payload[0u64].to_u32()
+                | (payload[1u64].to_u32() << 8u32)
+                | (payload[2u64].to_u32() << 16u32)
+            .Some(.VendorSpecific(CtaVendorBlockView {
+                oui,
+                payload: payload[3u64..payload.len()],
+            }))
+        } else {
+            .Some(.Reserved { tag, payload })
+        },
+        4u8 => if payload.len() >= 3u64 {
+            .Some(.SpeakerAllocation(CtaSpeakerAllocation {
+                byte0: payload[0u64],
+                byte1: payload[1u64],
+                byte2: payload[2u64],
+            }))
+        } else {
+            .Some(.Reserved { tag, payload })
+        },
+        5u8 => .Some(.VesaDtc(payload)),
+        7u8 => if payload.len() >= 1u64 {
+            let ext_tag: u8 = payload[0u64]
+            let rest: [u8] = payload[1u64..payload.len()]
+            let ext: CtaExtendedBlockView = match ext_tag {
+                0x00u8 => if rest.len() >= 1u64 {
+                    .VideoCapability(CtaVideoCapability { flags: rest[0u64] })
+                } else {
+                    .Other { ext_tag, payload: rest }
+                },
+                0x05u8 => if rest.len() >= 2u64 {
+                    .Colorimetry(CtaColorimetry { flags0: rest[0u64], flags1: rest[1u64] })
+                } else {
+                    .Other { ext_tag, payload: rest }
+                },
+                0x06u8 => if rest.len() >= 2u64 {
+                    .HdrStaticMetadata(CtaHdrStaticMetadata {
+                        eotf_mask: rest[0u64],
+                        descriptors_mask: rest[1u64],
+                        max_luminance_raw: if rest.len() >= 3u64 { rest[2u64] } else { 0u8 },
+                        max_frame_avg_luminance_raw: if rest.len() >= 4u64 { rest[3u64] } else { 0u8 },
+                        min_luminance_raw: if rest.len() >= 5u64 { rest[4u64] } else { 0u8 },
+                    })
+                } else {
+                    .Other { ext_tag, payload: rest }
+                },
+                0x0Eu8 => .YCbCr420Video(CtaVideoBlockView { raw: rest }),
+                0x0Fu8 => .YCbCr420CapMap(rest),
+                _ => .Other { ext_tag, payload: rest },
+            }
+            .Some(.Extended(ext))
+        } else {
+            .Some(.Reserved { tag, payload })
+        },
+        _ => .Some(.Reserved { tag, payload }),
+    }
+}
+
+/// Zero-alloc iterator over trailing 18-byte DTDs in a CTA-861 Extension Block.
+@derive(Copy)
+pub struct CtaDtdIter {
+    priv raw: [u8],
+    priv pos: u64,
+}
+
+/// Create a zero-alloc iterator over trailing Detailed Timing Descriptors (`dtd_offset..127`).
+@inline(always)
+pub fn CtaExtensionView.dtds(me: CtaExtensionView) -> CtaDtdIter {
+    let off: u64 = me.raw[2u64].to_u64()
+    let start: u64 = if off < 4u64 { EDID_CHECKSUM_OFFSET } else { off }
+    CtaDtdIter { raw: me.raw, pos: start }
+}
+
+/// Advance to the next trailing DTD, stopping at zero-padding (`pixel_clock == 0`) or byte 127.
+pub fn CtaDtdIter.next(mut me: CtaDtdIter) -> Option<DetailedTimingDescriptor> {
+    if me.pos + EDID_DESCRIPTOR_LEN > EDID_CHECKSUM_OFFSET {
+        return .None
+    }
+    let slot: [u8] = me.raw[me.pos..me.pos + EDID_DESCRIPTOR_LEN]
+    if slot[0u64] == 0u8 && slot[1u64] == 0u8 {
+        me.pos = EDID_CHECKSUM_OFFSET
+        return .None
+    }
+    me.pos += EDID_DESCRIPTOR_LEN
+    .Some(parse_dtd_unchecked(slot))
+}
+
+// ---------------------------------------------------------------------------
+// 3. Multi-Block EdidDocumentView (Base Block + N Extension Blocks)
+// ---------------------------------------------------------------------------
+
+/// Dispatched view of a single 128-byte EDID Extension Block.
+@derive(Copy)
+pub enum ExtensionBlockView {
+    /// CTA-861 Extension Block (`tag == 0x02`).
+    Cta861(CtaExtensionView)
+    /// EDID Extension Block Map (`tag == 0xF0`).
+    BlockMap([u8])
+    /// VESA DisplayID Extension Block (`tag == 0x70`).
+    DisplayId([u8])
+    /// Any other checksum-validated 128-byte extension block.
+    Other { pub tag: u8, pub raw: [u8] }
+}
+
+/// Zero-copy `@derive(Copy)` view over a complete EDID document (128-byte Base
+/// Block + all declared 128-byte extension blocks, 128B..32768B).
+@derive(Copy)
+pub struct EdidDocumentView {
+    pub base: EdidBlockView,
+    pub raw: [u8],
+}
+
+/// Parse and validate a complete EDID document: validates the Base Block and
+/// verifies every declared extension block is present and has a valid mod-256
+/// checksum (plus valid `dtd_offset` for CTA-861 extensions). Zero heap allocations.
+pub fn EdidDocumentView.parse(data: [u8]) -> EdidDocumentView fails { EdidError } {
+    let base: EdidBlockView = EdidBlockView.parse(data)?
+    let ext_count: u8 = base.extension_count()
+    let total_blocks: u64 = 1u64 + ext_count.to_u64()
+    let total_bytes: u64 = total_blocks * EDID_BLOCK_LEN
+    if data.len() < total_bytes {
+        let avail_ext: u8 = ((data.len() / EDID_BLOCK_LEN) - 1u64).to_u8()
+        fail .MissingExtensions { declared: ext_count, available: avail_ext }
+    }
+    let idx: u64 = 1u64
+    while idx < total_blocks {
+        let off: u64 = idx * EDID_BLOCK_LEN
+        let blk: [u8] = data[off..off + EDID_BLOCK_LEN]
+        let sum: u8 = checksum_sum_u8(blk)
+        if sum != 0u8 {
+            fail .InvalidChecksum { block_index: idx.to_u8(), sum }
+        }
+        if blk[0u64] == EXT_TAG_CTA_861 {
+            let dtd_off: u8 = blk[2u64]
+            if dtd_off != 0u8 && (dtd_off < 4u8 || dtd_off > 127u8) {
+                fail .InvalidCtaDtdOffset { dtd_offset: dtd_off }
+            }
+        }
+        idx += 1u64
+    }
+    EdidDocumentView { base, raw: data[0u64..total_bytes] }
+}
+
+/// Declared number of 128-byte extension blocks (`0..=255`).
+@inline(always)
+pub fn EdidDocumentView.extension_count(me: EdidDocumentView) -> u8 {
+    me.base.extension_count()
+}
+
+/// Total number of 128-byte blocks in this document (`1 + extension_count`).
+@inline(always)
+pub fn EdidDocumentView.block_count(me: EdidDocumentView) -> u64 {
+    1u64 + me.base.extension_count().to_u64()
+}
+
+/// Access extension block `index` (`0..extension_count`), dispatched by tag.
+pub fn EdidDocumentView.extension(me: EdidDocumentView, index: u64) -> Option<ExtensionBlockView> {
+    if index >= me.base.extension_count().to_u64() {
+        return .None
+    }
+    let off: u64 = (1u64 + index) * EDID_BLOCK_LEN
+    let blk: [u8] = me.raw[off..off + EDID_BLOCK_LEN]
+    let tag: u8 = blk[0u64]
+    match tag {
+        0x02u8 => .Some(.Cta861(CtaExtensionView { raw: blk })),
+        0xF0u8 => .Some(.BlockMap(blk)),
+        0x70u8 => .Some(.DisplayId(blk)),
+        _ => .Some(.Other { tag, raw: blk }),
+    }
+}
+
+/// Access extension block `index` specifically as a `CtaExtensionView`.
+@inline(always)
+pub fn EdidDocumentView.cta_extension(me: EdidDocumentView, index: u64) -> Option<CtaExtensionView> {
+    match me.extension(index) {
+        .Some(.Cta861(c)) => .Some(c),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Zero-Alloc Single-Pass Display Summary (`scan_edid_summary`)
+// ---------------------------------------------------------------------------
+
+/// Compact single-pass display capability summary produced by `scan_edid_summary`.
+@derive(Copy, Eq, Show)
+pub struct EdidSummary {
+    pub manufacturer: [u8; 3],
+    pub product_code: u16,
+    pub edid_version: u8,
+    pub edid_revision: u8,
+    pub is_digital: bool,
+    pub preferred_h: u16,
+    pub preferred_v: u16,
+    pub preferred_refresh_mhz: u32,
+    pub dtd_count: u8,
+    pub standard_timing_count: u8,
+    pub established_timing_count: u8,
+    pub extension_count: u8,
+    pub cta_extension_count: u8,
+    pub cta_vic_count: u8,
+    pub cta_audio_count: u8,
+    pub has_hdmi: bool,
+    pub has_hdmi_forum: bool,
+    pub has_hdr10: bool,
+    pub has_hlg: bool,
+    pub has_bt2020: bool,
+    pub has_basic_audio: bool,
+}
+
+/// Scan an EDID document (base block + all extensions) in a single zero-allocation
+/// pass and return a compact `EdidSummary`.
+pub fn scan_edid_summary(data: [u8]) -> EdidSummary fails { EdidError } {
+    let doc: EdidDocumentView = EdidDocumentView.parse(data)?
+    let hdr: EdidHeader = doc.base.header()
+    let disp: DisplayParams = doc.base.display_params()
+    let est: EstablishedTimings = doc.base.established_timings()
+
+    let pref_h: u16 = 0u16
+    let pref_v: u16 = 0u16
+    let pref_mhz: u32 = 0u32
+    let dtd_count: u8 = 0u8
+    let dit: DescriptorIter = doc.base.descriptors()
+    loop {
+        let .Some(desc) = dit.next() else { break }
+        if desc is .DetailedTiming(dtd) {
+            if dtd_count == 0u8 {
+                pref_h = dtd.h_active
+                pref_v = dtd.v_active
+                pref_mhz = dtd.refresh_rate_mhz()
+            }
+            dtd_count += 1u8
+        }
+    }
+
+    let std_count: u8 = 0u8
+    let sit: StandardTimingIter = doc.base.standard_timings()
+    loop {
+        let .Some(_) = sit.next() else { break }
+        std_count += 1u8
+    }
+
+    let cta_count: u8 = 0u8
+    let vic_count: u8 = 0u8
+    let audio_count: u8 = 0u8
+    let has_hdmi: bool = false
+    let has_hdmi_forum: bool = false
+    let has_hdr10: bool = false
+    let has_hlg: bool = false
+    let has_bt2020: bool = false
+    let has_basic_audio: bool = false
+
+    let ext_n: u64 = doc.extension_count().to_u64()
+    let ei: u64 = 0u64
+    while ei < ext_n {
+        if doc.cta_extension(ei) is .Some(cta) {
+            cta_count += 1u8
+            if cta.basic_audio() {
+                has_basic_audio = true
+            }
+            let dbit: CtaDataBlockIter = cta.data_blocks()
+            loop {
+                let .Some(blk) = dbit.next() else { break }
+                match blk {
+                    .Audio(a) => { audio_count += a.sad_count().to_u8() }
+                    .Video(v) => { vic_count += v.svd_count().to_u8() }
+                    .VendorSpecific(vs) => {
+                        if vs.is_hdmi_14() {
+                            has_hdmi = true
+                        }
+                        if vs.is_hdmi_forum() {
+                            has_hdmi_forum = true
+                        }
+                    }
+                    .Extended(ext) => match ext {
+                        .HdrStaticMetadata(hm) => {
+                            if hm.supports_hdr10_pq() {
+                                has_hdr10 = true
+                            }
+                            if hm.supports_hlg() {
+                                has_hlg = true
+                            }
+                        }
+                        .Colorimetry(cm) => {
+                            if cm.bt2020_rgb() || cm.bt2020_ycc() {
+                                has_bt2020 = true
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            let cdit: CtaDtdIter = cta.dtds()
+            loop {
+                let .Some(_) = cdit.next() else { break }
+                dtd_count += 1u8
+            }
+        }
+        ei += 1u64
+    }
+
+    EdidSummary {
+        manufacturer: hdr.manufacturer,
+        product_code: hdr.product_code,
+        edid_version: hdr.edid_version,
+        edid_revision: hdr.edid_revision,
+        is_digital: disp.is_digital(),
+        preferred_h: pref_h,
+        preferred_v: pref_v,
+        preferred_refresh_mhz: pref_mhz,
+        dtd_count,
+        standard_timing_count: std_count,
+        established_timing_count: est.standard_count(),
+        extension_count: doc.extension_count(),
+        cta_extension_count: cta_count,
+        cta_vic_count: vic_count,
+        cta_audio_count: audio_count,
+        has_hdmi,
+        has_hdmi_forum,
+        has_hdr10,
+        has_hlg,
+        has_bt2020,
+        has_basic_audio,
+    }
+}

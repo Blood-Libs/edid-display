@@ -1,0 +1,361 @@
+/// Zero-allocation error taxonomy (`EdidError`), VESA E-EDID 1.3/1.4 and
+/// CTA-861 wire constants, mod-256 checksum helpers, 15-bit PNP 3-letter ID
+/// codec, and zero-alloc CP437-to-UTF-8 descriptor text utilities shared
+/// across `edid_display`.
+namespace edid_display
+
+// ---------------------------------------------------------------------------
+// VESA E-EDID 1.3 / 1.4 & CTA-861 Wire Constants
+// ---------------------------------------------------------------------------
+
+/// Fixed byte length of every EDID base or extension block.
+pub const EDID_BLOCK_LEN: u64 = 128u64
+/// Byte length of the fixed EDID base-block header (`00 FF FF FF FF FF FF 00`).
+pub const EDID_HEADER_LEN: u64 = 8u64
+/// Byte offset of the 10-byte CIE 1931 chromaticity coordinates.
+pub const EDID_CHROMATICITY_OFFSET: u64 = 25u64
+/// Byte offset of the 3-byte Established Timings bitmask.
+pub const EDID_ESTABLISHED_OFFSET: u64 = 35u64
+/// Byte offset of the 8 Standard Timing slots (16 bytes total).
+pub const EDID_STD_TIMING_OFFSET: u64 = 38u64
+/// Number of Standard Timing slots in the EDID base block.
+pub const EDID_STD_TIMING_COUNT: u64 = 8u64
+/// Byte offset of the 4 18-byte descriptor blocks (72 bytes total).
+pub const EDID_DESCRIPTOR_OFFSET: u64 = 54u64
+/// Byte length of each Detailed Timing or Monitor Descriptor block.
+pub const EDID_DESCRIPTOR_LEN: u64 = 18u64
+/// Number of 18-byte descriptor slots in the EDID base block.
+pub const EDID_DESCRIPTOR_COUNT: u64 = 4u64
+/// Byte offset of the extension block count inside the EDID base block.
+pub const EDID_EXTENSION_COUNT_OFFSET: u64 = 126u64
+/// Byte offset of the mod-256 checksum byte in every 128-byte block.
+pub const EDID_CHECKSUM_OFFSET: u64 = 127u64
+
+/// Standard EDID Extension Block Tags.
+pub const EXT_TAG_CTA_861: u8 = 0x02u8
+pub const EXT_TAG_VTB: u8 = 0x10u8
+pub const EXT_TAG_DI: u8 = 0x40u8
+pub const EXT_TAG_LS: u8 = 0x50u8
+pub const EXT_TAG_DPVL: u8 = 0x60u8
+pub const EXT_TAG_DISPLAYID: u8 = 0x70u8
+pub const EXT_TAG_BLOCK_MAP: u8 = 0xF0u8
+pub const EXT_TAG_MANUFACTURER: u8 = 0xFFu8
+
+/// Standard EDID Monitor / Display Descriptor Tags (`slot[3]`).
+pub const TAG_SERIAL_NUMBER: u8 = 0xFFu8
+pub const TAG_UNSPECIFIED_TEXT: u8 = 0xFEu8
+pub const TAG_RANGE_LIMITS: u8 = 0xFDu8
+pub const TAG_PRODUCT_NAME: u8 = 0xFCu8
+pub const TAG_WHITE_POINT: u8 = 0xFBu8
+pub const TAG_STANDARD_TIMINGS: u8 = 0xFAu8
+pub const TAG_COLOR_MANAGEMENT: u8 = 0xF9u8
+pub const TAG_CVT_TIMINGS: u8 = 0xF8u8
+pub const TAG_ESTABLISHED_TIMINGS_III: u8 = 0xF7u8
+pub const TAG_DUMMY: u8 = 0x10u8
+
+/// CTA-861 Data Block Collection Tag Codes (bits 7..5 of data block header).
+pub const CTA_TAG_AUDIO: u8 = 1u8
+pub const CTA_TAG_VIDEO: u8 = 2u8
+pub const CTA_TAG_VENDOR_SPECIFIC: u8 = 3u8
+pub const CTA_TAG_SPEAKER_ALLOCATION: u8 = 4u8
+pub const CTA_TAG_VESA_DTC: u8 = 5u8
+pub const CTA_TAG_EXTENDED: u8 = 7u8
+
+/// CTA-861 Extended Tag Codes (first payload byte when `tag == 7`).
+pub const CTA_EXT_VIDEO_CAPABILITY: u8 = 0x00u8
+pub const CTA_EXT_VENDOR_VIDEO: u8 = 0x01u8
+pub const CTA_EXT_COLORIMETRY: u8 = 0x05u8
+pub const CTA_EXT_HDR_STATIC_METADATA: u8 = 0x06u8
+pub const CTA_EXT_HDR_DYNAMIC_METADATA: u8 = 0x07u8
+pub const CTA_EXT_YCBCR420_VIDEO: u8 = 0x0Eu8
+pub const CTA_EXT_YCBCR420_CAPABILITY_MAP: u8 = 0x0Fu8
+pub const CTA_EXT_INFOFRAME: u8 = 0x20u8
+
+/// Well-known 24-bit IEEE OUIs found in CTA-861 Vendor-Specific Data Blocks.
+pub const OUI_HDMI_LICENSING: u32 = 0x000C03u32
+pub const OUI_HDMI_FORUM: u32 = 0xC45DD8u32
+pub const OUI_AMD_FREESYNC: u32 = 0x00001Au32
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Error Taxonomy
+// ---------------------------------------------------------------------------
+
+/// Comprehensive `@derive(Copy, Eq, Show)` error type for EDID base-block
+/// parsing, CTA-861 extension decoding, multi-block documents, and writers.
+@derive(Copy, Eq, Show)
+pub enum EdidError {
+    /// Input buffer ended before the required number of bytes was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Fixed 8-byte EDID base-block header did not equal `00 FF FF FF FF FF FF 00`.
+    InvalidHeader
+    /// Wrapping mod-256 sum of the 128-byte block at `block_index` was non-zero.
+    InvalidChecksum { pub block_index: u8, pub sum: u8 }
+    /// Manufacturer PNP code contained a byte outside uppercase ASCII `'A'..'Z'`.
+    InvalidManufacturerCode
+    /// Extension block tag did not match the expected value (e.g. `0x02` for CTA-861).
+    InvalidExtensionTag { pub expected: u8, pub actual: u8 }
+    /// CTA-861 `dtd_offset` was neither `0` nor in `4..=127`.
+    InvalidCtaDtdOffset { pub dtd_offset: u8 }
+    /// CTA-861 data block length exceeded the declared `dtd_offset` boundary.
+    InvalidCtaDataBlock { pub offset: u64, pub length: u8 }
+    /// Base block declared more extension blocks than present in the input slice.
+    MissingExtensions { pub declared: u8, pub available: u8 }
+    /// Caller-provided destination slice was too small for the requested write.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Monitor descriptor text exceeded the VESA 13-byte limit.
+    InvalidTextLength { pub length: u64 }
+    /// Timing or chromaticity field exceeded its VESA bitfield capacity.
+    InvalidTimingParameter
+    /// CTA-861 Data Block Collection exceeded the maximum 123-byte payload budget.
+    CtaBlockOverflow { pub needed: u64, pub max: u64 }
+    /// Total extension block count exceeded `255`.
+    ExtensionCountOverflow { pub count: u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Mod-256 Checksum & Header Helpers
+// ---------------------------------------------------------------------------
+
+/// Compute the wrapping mod-256 sum of every byte in `data`.
+@inline(always)
+@overflow(wrap)
+pub fn checksum_sum_u8(data: [u8]) -> u8 {
+    let sum: u8 = 0u8
+    let i: u64 = 0u64
+    let n: u64 = data.len()
+    while i < n {
+        sum = sum + data[i]
+        i += 1u64
+    }
+    sum
+}
+
+/// Returns `true` iff `block` is at least 128 bytes and `sum(block[0..128]) & 0xFF == 0`.
+@inline(always)
+pub fn verify_block_checksum(block: [u8]) -> bool {
+    if block.len() < EDID_BLOCK_LEN {
+        return false
+    }
+    checksum_sum_u8(block[0u64..EDID_BLOCK_LEN]) == 0u8
+}
+
+/// Compute the checksum byte (`block[127]`) that makes `sum(block[0..128]) & 0xFF == 0`
+/// from the first 127 bytes of a block.
+@inline(always)
+@overflow(wrap)
+pub fn compute_block_checksum(prefix_127: [u8]) -> u8 {
+    let limit: u64 = if prefix_127.len() < EDID_CHECKSUM_OFFSET {
+        prefix_127.len()
+    } else {
+        EDID_CHECKSUM_OFFSET
+    }
+    0u8 - checksum_sum_u8(prefix_127[0u64..limit])
+}
+
+/// Returns `true` iff `data` begins with the VESA EDID 8-byte fixed header
+/// `00 FF FF FF FF FF FF 00`.
+@inline(always)
+pub fn has_edid_header(data: [u8]) -> bool {
+    data.len() >= EDID_HEADER_LEN
+        && data[0u64] == 0x00u8
+        && data[1u64] == 0xFFu8
+        && data[2u64] == 0xFFu8
+        && data[3u64] == 0xFFu8
+        && data[4u64] == 0xFFu8
+        && data[5u64] == 0xFFu8
+        && data[6u64] == 0xFFu8
+        && data[7u64] == 0x00u8
+}
+
+// ---------------------------------------------------------------------------
+// PNP 15-Bit 3-Letter Manufacturer ID Codec
+// ---------------------------------------------------------------------------
+
+/// Decode a VESA 15-bit big-endian compressed PNP manufacturer ID into 3 ASCII bytes
+/// (e.g. `0x10AC` -> `"DEL"`, `0x4C2D` -> `"SAM"`, `0x0472` -> `"ACR"`).
+@inline(always)
+pub fn decode_pnp_id(raw_be: u16) -> [u8; 3] {
+    let c0: u8 = (((raw_be >> 10u16) & 0x1Fu16).to_u8()) + 0x40u8
+    let c1: u8 = (((raw_be >> 5u16) & 0x1Fu16).to_u8()) + 0x40u8
+    let c2: u8 = ((raw_be & 0x1Fu16).to_u8()) + 0x40u8
+    [c0, c1, c2]
+}
+
+/// Encode 3 uppercase ASCII letters (`'A'..='Z'`) into a VESA 15-bit PNP ID
+/// (stored big-endian at bytes `8..10` of the EDID base block).
+pub fn encode_pnp_id(code: [u8; 3]) -> u16 fails { EdidError } {
+    let a: u8 = code[0u64]
+    let b: u8 = code[1u64]
+    let c: u8 = code[2u64]
+    if a < 0x41u8 || a > 0x5Au8 || b < 0x41u8 || b > 0x5Au8 || c < 0x41u8 || c > 0x5Au8 {
+        fail .InvalidManufacturerCode
+    }
+    let v0: u16 = (a - 0x40u8).to_u16()
+    let v1: u16 = (b - 0x40u8).to_u16()
+    let v2: u16 = (c - 0x40u8).to_u16()
+    (v0 << 10u16) | (v1 << 5u16) | v2
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc CP437 Forward Table & UTF-8 Encoding Helpers
+// ---------------------------------------------------------------------------
+
+/// Code Page 437 -> Unicode BMP scalar value lookup table (VESA EDID text encoding).
+const CP437_FORWARD: [u16; 256] = [
+    0x0000u16, 0x263Au16, 0x263Bu16, 0x2665u16, 0x2666u16, 0x2663u16, 0x2660u16, 0x2022u16,
+    0x25D8u16, 0x25CBu16, 0x25D9u16, 0x2642u16, 0x2640u16, 0x266Au16, 0x266Bu16, 0x263Cu16,
+    0x25BAu16, 0x25C4u16, 0x2195u16, 0x203Cu16, 0x00B6u16, 0x00A7u16, 0x25ACu16, 0x21A8u16,
+    0x2191u16, 0x2193u16, 0x2192u16, 0x2190u16, 0x221Fu16, 0x2194u16, 0x25B2u16, 0x25BCu16,
+    0x0020u16, 0x0021u16, 0x0022u16, 0x0023u16, 0x0024u16, 0x0025u16, 0x0026u16, 0x0027u16,
+    0x0028u16, 0x0029u16, 0x002Au16, 0x002Bu16, 0x002Cu16, 0x002Du16, 0x002Eu16, 0x002Fu16,
+    0x0030u16, 0x0031u16, 0x0032u16, 0x0033u16, 0x0034u16, 0x0035u16, 0x0036u16, 0x0037u16,
+    0x0038u16, 0x0039u16, 0x003Au16, 0x003Bu16, 0x003Cu16, 0x003Du16, 0x003Eu16, 0x003Fu16,
+    0x0040u16, 0x0041u16, 0x0042u16, 0x0043u16, 0x0044u16, 0x0045u16, 0x0046u16, 0x0047u16,
+    0x0048u16, 0x0049u16, 0x004Au16, 0x004Bu16, 0x004Cu16, 0x004Du16, 0x004Eu16, 0x004Fu16,
+    0x0050u16, 0x0051u16, 0x0052u16, 0x0053u16, 0x0054u16, 0x0055u16, 0x0056u16, 0x0057u16,
+    0x0058u16, 0x0059u16, 0x005Au16, 0x005Bu16, 0x005Cu16, 0x005Du16, 0x005Eu16, 0x005Fu16,
+    0x0060u16, 0x0061u16, 0x0062u16, 0x0063u16, 0x0064u16, 0x0065u16, 0x0066u16, 0x0067u16,
+    0x0068u16, 0x0069u16, 0x006Au16, 0x006Bu16, 0x006Cu16, 0x006Du16, 0x006Eu16, 0x006Fu16,
+    0x0070u16, 0x0071u16, 0x0072u16, 0x0073u16, 0x0074u16, 0x0075u16, 0x0076u16, 0x0077u16,
+    0x0078u16, 0x0079u16, 0x007Au16, 0x007Bu16, 0x007Cu16, 0x007Du16, 0x007Eu16, 0x2302u16,
+    0x00C7u16, 0x00FCu16, 0x00E9u16, 0x00E2u16, 0x00E4u16, 0x00E0u16, 0x00E5u16, 0x00E7u16,
+    0x00EAu16, 0x00EBu16, 0x00E8u16, 0x00EFu16, 0x00EEu16, 0x00ECu16, 0x00C4u16, 0x00C5u16,
+    0x00C9u16, 0x00E6u16, 0x00C6u16, 0x00F4u16, 0x00F6u16, 0x00F2u16, 0x00FBu16, 0x00F9u16,
+    0x00FFu16, 0x00D6u16, 0x00DCu16, 0x00A2u16, 0x00A3u16, 0x00A5u16, 0x20A7u16, 0x0192u16,
+    0x00E1u16, 0x00EDu16, 0x00F3u16, 0x00FAu16, 0x00F1u16, 0x00D1u16, 0x00AAu16, 0x00BAu16,
+    0x00BFu16, 0x2310u16, 0x00ACu16, 0x00BDu16, 0x00BCu16, 0x00A1u16, 0x00ABu16, 0x00BBu16,
+    0x2591u16, 0x2592u16, 0x2593u16, 0x2502u16, 0x2524u16, 0x2561u16, 0x2562u16, 0x2556u16,
+    0x2555u16, 0x2563u16, 0x2551u16, 0x2557u16, 0x255Du16, 0x255Cu16, 0x255Bu16, 0x2510u16,
+    0x2514u16, 0x2534u16, 0x252Cu16, 0x251Cu16, 0x2500u16, 0x253Cu16, 0x255Eu16, 0x255Fu16,
+    0x255Au16, 0x2554u16, 0x2569u16, 0x2566u16, 0x2560u16, 0x2550u16, 0x256Cu16, 0x2567u16,
+    0x2568u16, 0x2564u16, 0x2565u16, 0x2559u16, 0x2558u16, 0x2552u16, 0x2553u16, 0x256Bu16,
+    0x256Au16, 0x2518u16, 0x250Cu16, 0x2588u16, 0x2584u16, 0x258Cu16, 0x2590u16, 0x2580u16,
+    0x03B1u16, 0x00DFu16, 0x0393u16, 0x03C0u16, 0x03A3u16, 0x03C3u16, 0x00B5u16, 0x03C4u16,
+    0x03A6u16, 0x0398u16, 0x03A9u16, 0x03B4u16, 0x221Eu16, 0x03C6u16, 0x03B5u16, 0x2229u16,
+    0x2261u16, 0x00B1u16, 0x2265u16, 0x2264u16, 0x2320u16, 0x2321u16, 0x00F7u16, 0x2248u16,
+    0x00B0u16, 0x2219u16, 0x00B7u16, 0x221Au16, 0x207Fu16, 0x00B2u16, 0x25A0u16, 0x00A0u16,
+]
+
+/// Map a single Code Page 437 byte (`0x00..=0xFF`) to its Unicode scalar code point.
+@inline(always)
+pub fn cp437_to_unicode(code: u8) -> u32 {
+    CP437_FORWARD[code.to_u64()].to_u32()
+}
+
+/// Returns `true` iff a CP437 byte maps to Unicode whitespace trimmed by `str::trim()`
+/// (`0x20` ASCII space or `0xFF` U+00A0 NBSP).
+@inline(always)
+priv fn is_cp437_trim_space(code: u8) -> bool {
+    code == 0x20u8 || code == 0xFFu8
+}
+
+/// Encode a BMP Unicode code point (`0x0000..=0xFFFF`) into UTF-8 bytes at `dst[at..]`,
+/// returning the number of bytes written (`1`, `2`, or `3`).
+@inline(always)
+priv fn write_bmp_utf8(cp: u32, mut dst: [u8], at: u64) -> u64 fails { EdidError } {
+    if cp < 0x80u32 {
+        if at + 1u64 > dst.len() {
+            fail .BufferTooSmall { needed: at + 1u64, available: dst.len() }
+        }
+        dst[at] = cp.to_u8()
+        1u64
+    } else if cp < 0x800u32 {
+        if at + 2u64 > dst.len() {
+            fail .BufferTooSmall { needed: at + 2u64, available: dst.len() }
+        }
+        dst[at] = (0xC0u32 | (cp >> 6u32)).to_u8()
+        dst[at + 1u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        2u64
+    } else {
+        if at + 3u64 > dst.len() {
+            fail .BufferTooSmall { needed: at + 3u64, available: dst.len() }
+        }
+        dst[at] = (0xE0u32 | (cp >> 12u32)).to_u8()
+        dst[at + 1u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        dst[at + 2u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        3u64
+    }
+}
+
+/// Zero-copy view over a 13-byte EDID Monitor Descriptor text payload
+/// (`ProductName 0xFC`, `SerialNumber 0xFF`, `UnspecifiedText 0xFE`).
+@derive(Copy)
+pub struct MonitorTextView {
+    pub raw: [u8],
+}
+
+/// Return the raw 13-byte slice as stored in the EDID descriptor.
+@inline(always)
+pub fn MonitorTextView.raw_bytes(me: MonitorTextView) -> [u8] {
+    me.raw
+}
+
+/// Return a zero-alloc ASCII slice truncated at the first `0x0A` (`'\n'`) or `0x00`
+/// and trimmed of trailing ASCII spaces (`0x20`).
+pub fn MonitorTextView.trimmed_ascii(me: MonitorTextView) -> [u8] {
+    let end: u64 = 0u64
+    let n: u64 = me.raw.len()
+    while end < n {
+        let b: u8 = me.raw[end]
+        if b == 0x0Au8 || b == 0x00u8 {
+            break
+        }
+        end += 1u64
+    }
+    while end > 0u64 && me.raw[end - 1u64] == 0x20u8 {
+        end -= 1u64
+    }
+    let start: u64 = 0u64
+    while start < end && me.raw[start] == 0x20u8 {
+        start += 1u64
+    }
+    me.raw[start..end]
+}
+
+/// Decode the 13-byte CP437 descriptor text into `dst` as UTF-8, filtering out
+/// `0x0A` (`'\n'`) bytes and trimming leading/trailing Unicode whitespace —
+/// matching `emersion/rust-edid`'s `parse_descriptor_text` with **0 heap allocations**.
+/// A caller buffer of 39 bytes (`[u8; 39]`) is guaranteed sufficient for any 13-byte input.
+pub fn MonitorTextView.write_cp437_utf8_into(me: MonitorTextView, mut dst: [u8]) -> u64 fails { EdidError } {
+    let n: u64 = me.raw.len()
+    // Find first and last non-(0x0A / trim-whitespace) byte indices.
+    let start: u64 = 0u64
+    while start < n && (me.raw[start] == 0x0Au8 || is_cp437_trim_space(me.raw[start])) {
+        start += 1u64
+    }
+    let end: u64 = n
+    while end > start && (me.raw[end - 1u64] == 0x0Au8 || is_cp437_trim_space(me.raw[end - 1u64])) {
+        end -= 1u64
+    }
+    let out_pos: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let b: u8 = me.raw[i]
+        if b != 0x0Au8 {
+            let cp: u32 = cp437_to_unicode(b)
+            let w: u64 = write_bmp_utf8(cp, mut dst, out_pos)?
+            out_pos += w
+        }
+        i += 1u64
+    }
+    out_pos
+}
+
+/// Convenience helper returning an owned UTF-8 `str` decoded from CP437 and trimmed.
+pub fn MonitorTextView.to_str(me: MonitorTextView) -> str {
+    let buf: [u8; 40] = [0u8; 40]
+    let len: u64 = me.write_cp437_utf8_into(mut buf) ?? 0u64
+    std.text.from_utf8_slice(buf[0u64..len]) ?? ""
+}
+
+/// Count set bits in a byte (`0..=8`).
+@inline(always)
+pub fn popcount_u8(v: u8) -> u8 {
+    let x: u8 = v
+    let c: u8 = 0u8
+    while x != 0u8 {
+        c += x & 1u8
+        x = x >> 1u8
+    }
+    c
+}
