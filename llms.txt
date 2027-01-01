@@ -1,0 +1,25 @@
+# edid-display (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep VESA E-EDID 1.3/1.4 & CTA-861 display identification binary codec: PNP 15-bit IDs, CIE 1931 10-bit chromaticity, DTDs, Monitor Descriptors, HDMI/HDR CTA blocks & zero-alloc writers
+
+- Version: v0.1.0
+- Package name: edid_display
+- Install: `blood pkg add github:Blood-Libs/edid-display@v0.1.0 --name edid_display`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Media, 3D & Graphics
+- Repository: https://github.com/Blood-Libs/edid-display
+- Docs: https://blood-libs.github.io/edid-display/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.083 ms vs Rust 0.204 ms (2.44x Rust/Blood)
+- WASM32: Blood 0.094 ms (Rust N/A freestanding)
+- Native ELF: Blood 146.5 KiB vs Rust 310.1 KiB (-53%)
+- Peak RSS: Blood 1896 KiB vs Rust 2276 KiB (-17%)
+
+## Modules (4 source files, 4823 LOC, 15 pub fn)
+- `base.blood` (1135 LOC, 3 pub fn, 28 pub types)
+- `cta.blood` (695 LOC, 2 pub fn, 17 pub types)
+- `error.blood` (361 LOC, 8 pub fn, 48 pub types)
+- `writer.blood` (632 LOC, 2 pub fn, 5 pub types)
