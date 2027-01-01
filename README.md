@@ -1,8 +1,18 @@
 # `edid_display` — Pure Blood Zero-Alloc VESA E-EDID 1.3/1.4 & CTA-861 Codec
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/edid-display@v0.1.0 --name edid_display` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/edid-display/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/edid-display/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/edid-display@v0.1.0 --name edid_display`
+> **Docs & Benchmarks:** [blood-libs.github.io/edid-display/](https://blood-libs.github.io/edid-display/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Media, Audio & Layout
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.083 ms | 0.204 ms | **Blood 2.44× faster** |
+| WASM32 `Oz` gz | 3.6 KiB | N/A (bindgen) | Blood only |
+| Native ELF / RSS | 146.5 KiB / 1896 KiB | 310.1 KiB / 2276 KiB | -53% ELF |
+| LLVM Tests | 52/52 passed (1.06s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, zero-allocation binary parser and canonical writer for **VESA E-EDID 1.3 / 1.4
 (128-byte Base Blocks)** and **CTA-861 Extension Blocks** in pure **Blood `v0.0.26`**,
